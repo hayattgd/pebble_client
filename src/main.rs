@@ -353,7 +353,7 @@ fn setup(
         .build(),
     ));
 
-    let font = asset_server.load("fonts/DejaVuSansCondensed.ttf");
+    let font = asset_server.load("fonts/GoogleSans-Regular.ttf");
     let debug_font = TextFont::from(font.clone()).with_font_size(15.0);
     let label_font = TextFont::from(font.clone()).with_font_size(17.0);
     let slot_font = TextFont::from(font).with_font_size(13.0);
