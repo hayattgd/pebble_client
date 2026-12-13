@@ -52,11 +52,8 @@ impl Terrain {
         let mountain = ((continent - 0.12) / 0.88).clamp(0.0, 1.0);
         let ridge = (1.0 - (continent.abs())).powi(2) * mountain;
 
-        let height = SEA_LEVEL as f64
-            + continent * 34.0
-            + hills * 9.0
-            + detail * 2.0
-            + ridge * 38.0;
+        let height =
+            SEA_LEVEL as f64 + continent * 34.0 + hills * 9.0 + detail * 2.0 + ridge * 38.0;
 
         (height as i32).clamp(1, MAX_HEIGHT)
     }
@@ -92,11 +89,9 @@ impl Terrain {
         // Caves: carve tunnels out of the deeper rock. Keeping a roof of a few
         // blocks keeps the surface mostly intact.
         if depth > 5 && y > 2 {
-            let cave = self.noise.get([
-                x as f64 * 0.043,
-                y as f64 * 0.063,
-                z as f64 * 0.043,
-            ]);
+            let cave = self
+                .noise
+                .get([x as f64 * 0.043, y as f64 * 0.063, z as f64 * 0.043]);
             let cave2 = self.noise.get([
                 x as f64 * 0.017 + 41.0,
                 y as f64 * 0.041 + 13.0,
@@ -190,7 +185,11 @@ impl Terrain {
             for (x, z) in ring(radius) {
                 let height = self.height(x, z);
                 if height > SEA_LEVEL + 2 && height < 86 {
-                    return bevy::math::Vec3::new(x as f32 + 0.5, height as f32 + 2.0, z as f32 + 0.5);
+                    return bevy::math::Vec3::new(
+                        x as f32 + 0.5,
+                        height as f32 + 2.0,
+                        z as f32 + 0.5,
+                    );
                 }
             }
         }
@@ -261,7 +260,10 @@ mod tests {
                 }
             }
         }
-        assert!(differences > 100, "seeds produced only {differences} different columns");
+        assert!(
+            differences > 100,
+            "seeds produced only {differences} different columns"
+        );
     }
 
     #[test]
@@ -272,4 +274,3 @@ mod tests {
         }
     }
 }
-

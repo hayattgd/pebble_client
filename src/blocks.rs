@@ -91,7 +91,16 @@ const fn def(
 
 pub static BLOCKS: [BlockDef; BLOCK_COUNT] = [
     // 0 air
-    def("Air", RenderKind::Air, false, [0, 0, 0], [0, 0, 0], [0, 0, 0], 0.0, false),
+    def(
+        "Air",
+        RenderKind::Air,
+        false,
+        [0, 0, 0],
+        [0, 0, 0],
+        [0, 0, 0],
+        0.0,
+        false,
+    ),
     def(
         "Stone",
         RenderKind::Opaque,
@@ -515,4 +524,3 @@ mod tests {
         }
     }
 }
-

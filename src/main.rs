@@ -6,10 +6,14 @@
 //! in later; see `README.md` for the integration plan.
 
 mod blocks;
+mod protocol;
 mod terrain;
 
 use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bevy::image::ImagePlugin;
 use bevy::input::mouse::{AccumulatedMouseMotion, MouseWheel};
@@ -20,7 +24,11 @@ use bevy_voxel_world::custom_meshing::CHUNK_SIZE_F;
 use bevy_voxel_world::prelude::*;
 
 use blocks::BlockId;
-use terrain::{Terrain, MAX_HEIGHT};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use serde_json::{Value, json};
+use terrain::{MAX_HEIGHT, Terrain};
+
+use crate::protocol::codec::PacketCodec;
 
 const EYE_HEIGHT: f32 = 1.62;
 const PLAYER_RADIUS: f32 = 0.3;
@@ -123,11 +131,8 @@ impl VoxelWorldConfig for MainWorld {
     ) -> LodLevel {
         let center_x = chunk_position.x as f32 * CHUNK_SIZE_F + CHUNK_SIZE_F * 0.5;
         let center_z = chunk_position.z as f32 * CHUNK_SIZE_F + CHUNK_SIZE_F * 0.5;
-        let distance = Vec2::new(
-            center_x - camera_position.x,
-            center_z - camera_position.z,
-        )
-        .length();
+        let distance =
+            Vec2::new(center_x - camera_position.x, center_z - camera_position.z).length();
         if distance > 230.0 {
             2
         } else if distance > 130.0 {
@@ -531,8 +536,7 @@ fn update_player(
 
     if state.locked {
         player.yaw -= motion.delta.x * MOUSE_SENSITIVITY;
-        player.pitch = (player.pitch - motion.delta.y * MOUSE_SENSITIVITY)
-            .clamp(-1.53, 1.53);
+        player.pitch = (player.pitch - motion.delta.y * MOUSE_SENSITIVITY).clamp(-1.53, 1.53);
     }
 
     if keys.just_pressed(KeyCode::KeyF) {
@@ -582,11 +586,7 @@ fn update_player(
         };
         player.velocity = input * speed + Vec3::Y * vertical * speed;
     } else {
-        let speed = if sprinting {
-            SPRINT_SPEED
-        } else {
-            WALK_SPEED
-        };
+        let speed = if sprinting { SPRINT_SPEED } else { WALK_SPEED };
         player.velocity.x = input.x * speed;
         player.velocity.z = input.z * speed;
         player.velocity.y -= GRAVITY * dt;
@@ -772,7 +772,9 @@ fn update_target_outline(
     target: Res<TargetBlock>,
     mut segments: Query<(&OutlineSegment, &mut Transform, &mut Visibility)>,
 ) {
-    let center = target.0.map(|position| position.as_vec3() + Vec3::splat(0.5));
+    let center = target
+        .0
+        .map(|position| position.as_vec3() + Vec3::splat(0.5));
 
     for (segment, mut transform, mut visibility) in &mut segments {
         let Some(center) = center else {
@@ -865,5 +867,87 @@ fn update_ui(
             Color::srgba(0.0, 0.0, 0.0, 0.7)
         };
         *border = BorderColor::all(color);
+    }
+}
+
+// I was lazy so I'm just gonna place connection stuff here
+#[test]
+#[ignore = "Requires an internet connection and the official Pebble server"]
+fn connects_to_pebble() -> anyhow::Result<()> {
+    const SERVER: &str = "pebbleworlds.com";
+    const PORT: u16 = 28443;
+
+    // Load trusted root certificates.
+    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+    let config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+
+    // Establish TCP connection.
+    let tcp = TcpStream::connect((SERVER, PORT))?;
+
+    tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
+    tcp.set_write_timeout(Some(Duration::from_secs(10)))?;
+
+    // Establish TLS connection.
+    let server_name = SERVER.to_owned().try_into()?;
+
+    let connection = ClientConnection::new(Arc::new(config), server_name)?;
+
+    let mut stream = StreamOwned::new(connection, tcp);
+
+    println!("TLS connection established!");
+
+    // Send hello packet.
+    let hello = json!({
+        "type": "hello",
+        "version": 4,
+        "name": "awehawehaw",
+        "invite": null,
+        "reconnect": null,
+        "build": 2026121207u64
+    });
+
+    let encoded = PacketCodec::encode(&hello).unwrap();
+    stream.write_all(&encoded).unwrap();
+
+    println!("Sent hello packet!");
+
+    // Receive server packets.
+    let mut codec = PacketCodec::new();
+    let mut buffer = [0u8; 4096];
+
+    loop {
+        // Check whether we already have a complete packet.
+        while let Some(packet) = codec.decode::<Value>().unwrap() {
+            println!("Received: {packet:#}");
+
+            match packet["type"].as_str() {
+                Some("welcome") => {
+                    println!("Successfully connected to Pebble!");
+                    return Ok(());
+                }
+
+                Some("update_required") => {
+                    anyhow::bail!("Server requires a different client build");
+                }
+
+                Some("error") => {
+                    anyhow::bail!("Server returned an error: {packet}");
+                }
+
+                _ => {}
+            }
+        }
+
+        // Read more TCP data.
+        let bytes_read = stream.read(&mut buffer).unwrap();
+
+        if bytes_read == 0 {
+            anyhow::bail!("Server closed the connection");
+        }
+
+        codec.feed(&buffer[..bytes_read]);
     }
 }
