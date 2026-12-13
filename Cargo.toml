@@ -1,0 +1,18 @@
+[package]
+name = "pebble_client"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bevy = { version = "0.20.1", default-features = false, features = ["3d", "ui", "png"] }
+bevy_voxel_world = "0.20.0"
+noise = "0.9"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.bevy_voxel_world]
+opt-level = 3

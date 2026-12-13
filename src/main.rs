@@ -1,0 +1,869 @@
+//! Pebble graphical client: Bevy + `bevy_voxel_world` milestone.
+//!
+//! This binary renders an approximate local Pebble world so the camera, voxel
+//! engine, block interaction and UI can be exercised without the network
+//! protocol. The server's `(seed, terrain)` key and edit overlay will be wired
+//! in later; see `README.md` for the integration plan.
+
+mod blocks;
+mod terrain;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use bevy::image::ImagePlugin;
+use bevy::input::mouse::{AccumulatedMouseMotion, MouseWheel};
+use bevy::light::CascadeShadowConfigBuilder;
+use bevy::prelude::*;
+use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowResolution};
+use bevy_voxel_world::custom_meshing::CHUNK_SIZE_F;
+use bevy_voxel_world::prelude::*;
+
+use blocks::BlockId;
+use terrain::{Terrain, MAX_HEIGHT};
+
+const EYE_HEIGHT: f32 = 1.62;
+const PLAYER_RADIUS: f32 = 0.3;
+const PLAYER_HEIGHT: f32 = 1.8;
+const WALK_SPEED: f32 = 5.6;
+const SPRINT_SPEED: f32 = 9.2;
+const FLY_SPEED: f32 = 16.0;
+const FLY_SPRINT_SPEED: f32 = 34.0;
+const GRAVITY: f32 = 26.0;
+const JUMP_SPEED: f32 = 8.6;
+const MOUSE_SENSITIVITY: f32 = 0.0022;
+
+const HOTBAR_DEFAULT: [BlockId; 9] = [
+    blocks::GRASS,
+    blocks::DIRT,
+    blocks::STONE,
+    blocks::COBBLESTONE,
+    blocks::PLANKS,
+    blocks::LOG,
+    blocks::LEAVES,
+    blocks::SAND,
+    blocks::GLASS,
+];
+
+#[derive(Resource, Clone)]
+struct MainWorld {
+    terrain: Terrain,
+}
+
+impl Default for MainWorld {
+    fn default() -> Self {
+        Self {
+            terrain: Terrain::default(),
+        }
+    }
+}
+
+impl VoxelWorldConfig for MainWorld {
+    type MaterialIndex = u8;
+    type ChunkUserBundle = ();
+
+    fn spawning_distance(&self) -> u32 {
+        9
+    }
+
+    fn min_despawn_distance(&self) -> u32 {
+        2
+    }
+
+    fn voxel_texture(&self) -> Option<(String, u32)> {
+        Some(("voxel_texture.png".to_string(), blocks::TILE_COUNT))
+    }
+
+    fn texture_index_mapper(&self) -> TextureIndexMapperFn<Self::MaterialIndex> {
+        Arc::new(blocks::texture_indices)
+    }
+
+    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
+        let terrain = self.terrain;
+        Box::new(move |_chunk_pos, _lod, _previous| {
+            // A chunk asks for its padded cube in arbitrary order. Caching the
+            // column height keeps two noise evaluations per column instead of
+            // two per voxel.
+            let mut heights: HashMap<(i32, i32), i32> = HashMap::new();
+            Box::new(move |position, _previous| {
+                if position.y < 0 || position.y > MAX_HEIGHT + 8 {
+                    return WorldVoxel::Air;
+                }
+                let key = (position.x, position.z);
+                let height = *heights
+                    .entry(key)
+                    .or_insert_with(|| terrain.height(position.x, position.z));
+                let block = terrain.voxel_with_height(position.x, position.y, position.z, height);
+                if block == blocks::AIR {
+                    WorldVoxel::Air
+                } else {
+                    WorldVoxel::Solid(block)
+                }
+            })
+        })
+    }
+
+    fn translucent_materials(&self) -> Vec<(Self::MaterialIndex, Translucency)> {
+        vec![
+            (blocks::WATER, Translucency::blended()),
+            (blocks::GLASS, Translucency::blended()),
+            (blocks::LAVA, Translucency::blended()),
+            (blocks::LEAVES, Translucency::cutout()),
+            (blocks::TALL_GRASS, Translucency::cutout()),
+            (blocks::FLOWER, Translucency::cutout()),
+            (blocks::TORCH, Translucency::cutout()),
+        ]
+    }
+
+    fn chunk_lod(
+        &self,
+        chunk_position: IVec3,
+        _previous_lod: Option<LodLevel>,
+        camera_position: Vec3,
+    ) -> LodLevel {
+        let center_x = chunk_position.x as f32 * CHUNK_SIZE_F + CHUNK_SIZE_F * 0.5;
+        let center_z = chunk_position.z as f32 * CHUNK_SIZE_F + CHUNK_SIZE_F * 0.5;
+        let distance = Vec2::new(
+            center_x - camera_position.x,
+            center_z - camera_position.z,
+        )
+        .length();
+        if distance > 230.0 {
+            2
+        } else if distance > 130.0 {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+#[derive(Resource)]
+struct Player {
+    position: Vec3,
+    velocity: Vec3,
+    yaw: f32,
+    pitch: f32,
+    fly: bool,
+    on_ground: bool,
+    spawn: Vec3,
+}
+
+impl Player {
+    fn new(spawn: Vec3) -> Self {
+        Self {
+            position: spawn,
+            velocity: Vec3::ZERO,
+            yaw: 0.35,
+            pitch: -0.15,
+            fly: true,
+            on_ground: false,
+            spawn,
+        }
+    }
+
+    fn eye(&self) -> Vec3 {
+        self.position + Vec3::Y * EYE_HEIGHT
+    }
+
+    fn rotation(&self) -> Quat {
+        Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0)
+    }
+}
+
+#[derive(Resource)]
+struct ClientState {
+    selected: usize,
+    hotbar: [BlockId; 9],
+    show_debug: bool,
+    locked: bool,
+    ignore_click: bool,
+}
+
+impl Default for ClientState {
+    fn default() -> Self {
+        Self {
+            selected: 0,
+            hotbar: HOTBAR_DEFAULT,
+            show_debug: true,
+            locked: true,
+            ignore_click: false,
+        }
+    }
+}
+
+#[derive(Resource, Default)]
+struct TargetBlock(Option<IVec3>);
+
+#[derive(Component)]
+struct CameraMarker;
+
+#[derive(Component)]
+struct DebugText;
+
+#[derive(Component)]
+struct SelectedLabel;
+
+#[derive(Component)]
+struct HotbarSlot(usize);
+
+#[derive(Component)]
+struct OutlineSegment(u8);
+
+fn main() {
+    let (seed, show_help) = parse_args();
+    if show_help {
+        print_help();
+        return;
+    }
+
+    let terrain = Terrain::new(seed);
+    let spawn = terrain.spawn_position();
+    println!("pebble_client: seed {seed}, spawn {spawn:?}");
+
+    App::new()
+        .insert_resource(ClearColor(Color::srgb(0.55, 0.72, 0.92)))
+        .insert_resource(GlobalAmbientLight {
+            color: Color::srgb(0.72, 0.82, 1.0),
+            brightness: 420.0,
+            ..default()
+        })
+        .insert_resource(Player::new(spawn))
+        .insert_resource(ClientState::default())
+        .insert_resource(TargetBlock::default())
+        .add_plugins(
+            DefaultPlugins
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        title: format!("Pebble Client - world seed {seed}"),
+                        resolution: WindowResolution::new(1280, 720),
+                        ..default()
+                    }),
+                    primary_cursor_options: Some(CursorOptions {
+                        visible: false,
+                        grab_mode: CursorGrabMode::Locked,
+                        ..default()
+                    }),
+                    ..default()
+                })
+                .set(ImagePlugin::default_nearest()),
+        )
+        .add_plugins(VoxelWorldPlugin::with_config(MainWorld { terrain }))
+        .add_systems(Startup, setup)
+        .add_systems(
+            Update,
+            (
+                cursor_lock,
+                update_player,
+                target_and_interact,
+                hotbar_input,
+                update_target_outline,
+                update_ui,
+            )
+                .chain(),
+        )
+        .run();
+}
+
+fn parse_args() -> (u32, bool) {
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(1)
+        ^ (std::process::id().rotate_left(7));
+    let mut show_help = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--seed" | "-s" => {
+                if let Some(value) = args.next() {
+                    match value.parse::<u32>() {
+                        Ok(value) => seed = value,
+                        Err(_) => eprintln!("ignoring invalid seed: {value}"),
+                    }
+                }
+            }
+            "--help" | "-h" => show_help = true,
+            other => eprintln!("ignoring unknown argument: {other}"),
+        }
+    }
+    (seed, show_help)
+}
+
+fn print_help() {
+    println!(
+        "pebble-client (Bevy + bevy_voxel_world milestone)\n\n\
+         USAGE:\n    pebble-client [--seed N]\n\n\
+         CONTROLS:\n\
+             Mouse           look (cursor is locked on launch)\n\
+             WASD            move\n\
+             Space           jump / fly up\n\
+             Ctrl            fly down\n\
+             Shift           sprint\n\
+             F               toggle fly / walk\n\
+             Left click      break block\n\
+             Right click     place selected block\n\
+             1-9 / wheel     select hotbar block\n\
+             F3              toggle debug overlay\n\
+             Esc             release cursor (click to recapture)\n\
+             R               respawn at the computed spawn point\n\n\
+         The network protocol is not wired in yet. Terrain is a deterministic\n\
+         approximation; server block edits will be applied on top of it later."
+    );
+}
+
+fn setup(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    player: Res<Player>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    commands.spawn((
+        Camera3d::default(),
+        Projection::Perspective(PerspectiveProjection {
+            fov: 72.0f32.to_radians(),
+            near: 0.05,
+            far: 700.0,
+            ..default()
+        }),
+        Transform::from_translation(player.eye()).with_rotation(player.rotation()),
+        VoxelWorldCamera::<MainWorld>::default(),
+        CameraMarker,
+    ));
+
+    commands.spawn((
+        DirectionalLight {
+            color: Color::srgb(1.0, 0.95, 0.84),
+            illuminance: 11_000.0,
+            shadow_maps_enabled: true,
+            ..default()
+        },
+        Transform::from_xyz(60.0, 120.0, 35.0).looking_at(Vec3::ZERO, Vec3::Y),
+        CascadeShadowConfigBuilder {
+            num_cascades: 3,
+            maximum_distance: 260.0,
+            ..default()
+        }
+        .build(),
+    ));
+
+    let font = asset_server.load("fonts/DejaVuSansCondensed.ttf");
+    let debug_font = TextFont::from(font.clone()).with_font_size(15.0);
+    let label_font = TextFont::from(font.clone()).with_font_size(17.0);
+    let slot_font = TextFont::from(font).with_font_size(13.0);
+
+    commands
+        .spawn(Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            top: Val::Px(0.0),
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            ..default()
+        })
+        .with_children(|parent| {
+            for (node, color) in [
+                (
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Percent(50.0),
+                        top: Val::Percent(50.0),
+                        width: Val::Px(2.0),
+                        height: Val::Px(18.0),
+                        margin: UiRect::px(-1.0, 0.0, -9.0, 0.0),
+                        ..default()
+                    },
+                    Color::srgba(1.0, 1.0, 1.0, 0.9),
+                ),
+                (
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Percent(50.0),
+                        top: Val::Percent(50.0),
+                        width: Val::Px(18.0),
+                        height: Val::Px(2.0),
+                        margin: UiRect::px(-9.0, 0.0, -1.0, 0.0),
+                        ..default()
+                    },
+                    Color::srgba(1.0, 1.0, 1.0, 0.9),
+                ),
+            ] {
+                parent.spawn((node, BackgroundColor(color)));
+            }
+
+            parent.spawn((
+                Text::new("loading world..."),
+                debug_font.clone(),
+                TextColor(Color::WHITE),
+                TextShadow::default(),
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(12.0),
+                    top: Val::Px(10.0),
+                    ..default()
+                },
+                DebugText,
+            ));
+        });
+
+    commands
+        .spawn(Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            bottom: Val::Px(82.0),
+            width: Val::Percent(100.0),
+            height: Val::Px(26.0),
+            display: Display::Flex,
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            ..default()
+        })
+        .with_children(|parent| {
+            parent.spawn((
+                Text::new("Grass"),
+                label_font,
+                TextColor(Color::WHITE),
+                TextShadow::default(),
+                SelectedLabel,
+            ));
+        });
+
+    commands
+        .spawn(Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            bottom: Val::Px(20.0),
+            width: Val::Percent(100.0),
+            height: Val::Px(52.0),
+            display: Display::Flex,
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            column_gap: Val::Px(6.0),
+            ..default()
+        })
+        .with_children(|parent| {
+            for (index, block) in HOTBAR_DEFAULT.iter().copied().enumerate() {
+                let [r, g, b] = blocks::face_color(block);
+                parent
+                    .spawn((
+                        Node {
+                            width: Val::Px(46.0),
+                            height: Val::Px(46.0),
+                            border: UiRect::all(Val::Px(2.0)),
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgb_u8(r, g, b)),
+                        BorderColor::all(Color::srgba(0.0, 0.0, 0.0, 0.7)),
+                        HotbarSlot(index),
+                    ))
+                    .with_children(|slot| {
+                        slot.spawn((
+                            Text::new((index + 1).to_string()),
+                            slot_font.clone(),
+                            TextColor(Color::srgba(1.0, 1.0, 1.0, 0.95)),
+                            TextShadow {
+                                offset: Vec2::splat(1.0),
+                                color: Color::srgba(0.0, 0.0, 0.0, 0.9),
+                            },
+                            Node {
+                                position_type: PositionType::Absolute,
+                                left: Val::Px(3.0),
+                                top: Val::Px(0.0),
+                                ..default()
+                            },
+                        ));
+                    });
+            }
+        });
+
+    let outline_mesh = meshes.add(Cuboid::from_size(Vec3::ONE));
+    let outline_material = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.02, 0.02, 0.025),
+        unlit: true,
+        ..default()
+    });
+    for index in 0..12 {
+        commands.spawn((
+            Mesh3d(outline_mesh.clone()),
+            MeshMaterial3d(outline_material.clone()),
+            Transform::default(),
+            Visibility::Hidden,
+            OutlineSegment(index),
+        ));
+    }
+}
+
+fn cursor_lock(
+    mut cursors: Query<&mut CursorOptions, With<PrimaryWindow>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    mut state: ResMut<ClientState>,
+) {
+    let Ok(mut cursor) = cursors.single_mut() else {
+        return;
+    };
+
+    if keys.just_pressed(KeyCode::Escape) {
+        state.locked = false;
+        cursor.grab_mode = CursorGrabMode::None;
+        cursor.visible = true;
+    }
+
+    if !state.locked && mouse.just_pressed(MouseButton::Left) {
+        state.locked = true;
+        state.ignore_click = true;
+        cursor.grab_mode = CursorGrabMode::Locked;
+        cursor.visible = false;
+    }
+}
+
+fn update_player(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    motion: Res<AccumulatedMouseMotion>,
+    world: VoxelWorld<MainWorld>,
+    mut player: ResMut<Player>,
+    state: Res<ClientState>,
+    mut camera: Query<&mut Transform, With<CameraMarker>>,
+) {
+    let dt = time.delta_secs().min(0.05);
+
+    if state.locked {
+        player.yaw -= motion.delta.x * MOUSE_SENSITIVITY;
+        player.pitch = (player.pitch - motion.delta.y * MOUSE_SENSITIVITY)
+            .clamp(-1.53, 1.53);
+    }
+
+    if keys.just_pressed(KeyCode::KeyF) {
+        player.fly = !player.fly;
+        player.velocity = Vec3::ZERO;
+    }
+    if keys.just_pressed(KeyCode::KeyR) {
+        player.position = player.spawn;
+        player.velocity = Vec3::ZERO;
+        player.on_ground = false;
+    }
+
+    let forward = Vec3::new(-player.yaw.sin(), 0.0, -player.yaw.cos());
+    let right = Vec3::new(player.yaw.cos(), 0.0, -player.yaw.sin());
+
+    let mut input = Vec3::ZERO;
+    if keys.pressed(KeyCode::KeyW) {
+        input += forward;
+    }
+    if keys.pressed(KeyCode::KeyS) {
+        input -= forward;
+    }
+    if keys.pressed(KeyCode::KeyD) {
+        input += right;
+    }
+    if keys.pressed(KeyCode::KeyA) {
+        input -= right;
+    }
+    if input.length_squared() > 0.0 {
+        input = input.normalize();
+    }
+
+    let sprinting = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+
+    if player.fly {
+        let speed = if sprinting {
+            FLY_SPRINT_SPEED
+        } else {
+            FLY_SPEED
+        };
+        let vertical = if keys.pressed(KeyCode::Space) {
+            1.0
+        } else if keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight) {
+            -1.0
+        } else {
+            0.0
+        };
+        player.velocity = input * speed + Vec3::Y * vertical * speed;
+    } else {
+        let speed = if sprinting {
+            SPRINT_SPEED
+        } else {
+            WALK_SPEED
+        };
+        player.velocity.x = input.x * speed;
+        player.velocity.z = input.z * speed;
+        player.velocity.y -= GRAVITY * dt;
+
+        if player.on_ground && keys.just_pressed(KeyCode::Space) {
+            player.velocity.y = JUMP_SPEED;
+            player.on_ground = false;
+        }
+    }
+
+    let mut next = player.position;
+    next.x += player.velocity.x * dt;
+    if collides(&world, next) {
+        next.x = player.position.x;
+        player.velocity.x = 0.0;
+    }
+
+    next.z += player.velocity.z * dt;
+    if collides(&world, next) {
+        next.z = player.position.z;
+        player.velocity.z = 0.0;
+    }
+
+    next.y += player.velocity.y * dt;
+    if collides(&world, next) {
+        if player.velocity.y < 0.0 {
+            player.on_ground = true;
+        }
+        next.y = player.position.y;
+        player.velocity.y = 0.0;
+    } else {
+        player.on_ground = false;
+    }
+
+    player.position = next;
+    if player.position.y < -20.0 {
+        player.position = player.spawn;
+        player.velocity = Vec3::ZERO;
+    }
+
+    if let Ok(mut transform) = camera.single_mut() {
+        transform.translation = player.eye();
+        transform.rotation = player.rotation();
+    }
+}
+
+fn collides(world: &VoxelWorld<'_, '_, MainWorld>, feet: Vec3) -> bool {
+    let min_x = (feet.x - PLAYER_RADIUS).floor() as i32;
+    let max_x = (feet.x + PLAYER_RADIUS).floor() as i32;
+    let min_y = feet.y.floor() as i32;
+    let max_y = (feet.y + PLAYER_HEIGHT).floor() as i32;
+    let min_z = (feet.z - PLAYER_RADIUS).floor() as i32;
+    let max_z = (feet.z + PLAYER_RADIUS).floor() as i32;
+
+    for y in min_y..=max_y {
+        for z in min_z..=max_z {
+            for x in min_x..=max_x {
+                if let WorldVoxel::Solid(block) = world.get_voxel(IVec3::new(x, y, z)) {
+                    if blocks::is_solid(block) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn target_and_interact(
+    mouse: Res<ButtonInput<MouseButton>>,
+    mut state: ResMut<ClientState>,
+    player: Res<Player>,
+    camera: Query<&Transform, With<CameraMarker>>,
+    mut target: ResMut<TargetBlock>,
+    mut world: VoxelWorld<MainWorld>,
+) {
+    let Ok(transform) = camera.single() else {
+        return;
+    };
+
+    if !state.locked {
+        target.0 = None;
+        return;
+    }
+
+    let ray = Ray3d::new(transform.translation, transform.forward());
+    let hit = world.raycast(ray, &|(_, voxel)| match voxel {
+        WorldVoxel::Solid(block) => blocks::is_solid(block),
+        _ => false,
+    });
+
+    target.0 = hit.as_ref().map(|hit| hit.voxel_pos());
+
+    if state.ignore_click {
+        state.ignore_click = false;
+        return;
+    }
+
+    if mouse.just_pressed(MouseButton::Left) {
+        let Some(hit) = hit.as_ref() else {
+            return;
+        };
+        let position = hit.voxel_pos();
+        if let WorldVoxel::Solid(block) = world.get_voxel(position) {
+            if block != blocks::BEDROCK {
+                world.set_voxel(position, WorldVoxel::Air);
+            }
+        }
+    }
+
+    if mouse.just_pressed(MouseButton::Right) {
+        let Some(hit) = hit.as_ref() else {
+            return;
+        };
+        let normal = hit.voxel_normal().unwrap_or(IVec3::Y);
+        let position = hit.voxel_pos() + normal;
+        if position.y < 1 || position.y > MAX_HEIGHT + 4 {
+            return;
+        }
+        if player_intersects_block(position, player.position) {
+            return;
+        }
+        if matches!(
+            world.get_voxel(position),
+            WorldVoxel::Air | WorldVoxel::Unset
+        ) {
+            let block = state.hotbar[state.selected];
+            world.set_voxel(position, WorldVoxel::Solid(block));
+        }
+    }
+}
+
+fn player_intersects_block(block: IVec3, feet: Vec3) -> bool {
+    let min = block.as_vec3();
+    let max = min + Vec3::ONE;
+    let player_min = feet + Vec3::new(-PLAYER_RADIUS, 0.0, -PLAYER_RADIUS);
+    let player_max = feet + Vec3::new(PLAYER_RADIUS, PLAYER_HEIGHT, PLAYER_RADIUS);
+    min.x < player_max.x
+        && max.x > player_min.x
+        && min.y < player_max.y
+        && max.y > player_min.y
+        && min.z < player_max.z
+        && max.z > player_min.z
+}
+
+fn hotbar_input(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut wheel: MessageReader<MouseWheel>,
+    mut state: ResMut<ClientState>,
+) {
+    const DIGITS: [KeyCode; 9] = [
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+        KeyCode::Digit6,
+        KeyCode::Digit7,
+        KeyCode::Digit8,
+        KeyCode::Digit9,
+    ];
+
+    for (index, key) in DIGITS.iter().copied().enumerate() {
+        if keys.just_pressed(key) {
+            state.selected = index;
+        }
+    }
+
+    for event in wheel.read() {
+        if event.y > 0.0 {
+            state.selected = (state.selected + 8) % 9;
+        } else if event.y < 0.0 {
+            state.selected = (state.selected + 1) % 9;
+        }
+    }
+
+    if keys.just_pressed(KeyCode::F3) {
+        state.show_debug = !state.show_debug;
+    }
+}
+
+fn update_target_outline(
+    target: Res<TargetBlock>,
+    mut segments: Query<(&OutlineSegment, &mut Transform, &mut Visibility)>,
+) {
+    let center = target.0.map(|position| position.as_vec3() + Vec3::splat(0.5));
+
+    for (segment, mut transform, mut visibility) in &mut segments {
+        let Some(center) = center else {
+            *visibility = Visibility::Hidden;
+            continue;
+        };
+        *visibility = Visibility::Visible;
+
+        let index = segment.0 as usize;
+        let (offset, scale) = match index {
+            0..=3 => {
+                let y = if index % 2 == 0 { -0.5 } else { 0.5 };
+                let z = if index < 2 { -0.5 } else { 0.5 };
+                (Vec3::new(0.0, y, z) * 1.01, Vec3::new(1.02, 0.035, 0.035))
+            }
+            4..=7 => {
+                let x = if index % 2 == 0 { -0.5 } else { 0.5 };
+                let z = if index < 6 { -0.5 } else { 0.5 };
+                (Vec3::new(x, 0.0, z) * 1.01, Vec3::new(0.035, 1.02, 0.035))
+            }
+            _ => {
+                let x = if index % 2 == 0 { -0.5 } else { 0.5 };
+                let y = if index < 10 { -0.5 } else { 0.5 };
+                (Vec3::new(x, y, 0.0) * 1.01, Vec3::new(0.035, 0.035, 1.02))
+            }
+        };
+
+        transform.translation = center + offset;
+        transform.rotation = Quat::IDENTITY;
+        transform.scale = scale;
+    }
+}
+
+fn update_ui(
+    player: Res<Player>,
+    state: Res<ClientState>,
+    target: Res<TargetBlock>,
+    time: Res<Time>,
+    mut debug_text: Query<&mut Text, With<DebugText>>,
+    mut selected_label: Query<&mut Text, (With<SelectedLabel>, Without<DebugText>)>,
+    mut slots: Query<(&HotbarSlot, &mut BorderColor)>,
+) {
+    let selected_block = state.hotbar[state.selected];
+    let selected_name = blocks::def_of(selected_block).name;
+
+    if let Ok(mut text) = selected_label.single_mut() {
+        text.0 = selected_name.to_string();
+    }
+
+    if let Ok(mut text) = debug_text.single_mut() {
+        if state.show_debug {
+            let fps = 1.0 / time.delta_secs().max(0.0001);
+            let mode = if player.fly { "fly" } else { "walk" };
+            let target = target
+                .0
+                .map(|position| format!("{}, {}, {}", position.x, position.y, position.z))
+                .unwrap_or_else(|| "none".to_string());
+            text.0 = format!(
+                "Pebble Client (Bevy voxel milestone)\n\
+                 {fps:5.1} fps | {mode} | eye {:.1}, {:.1}, {:.1}\n\
+                 feet {:.1}, {:.1}, {:.1}\n\
+                 target {target}\n\
+                 selected {} ({})\n\n\
+                 WASD move | Space up/jump | Ctrl down | Shift sprint\n\
+                 F fly/walk | LMB break | RMB place | 1-9/wheel hotbar\n\
+                 F3 debug | Esc release cursor | R respawn",
+                player.eye().x,
+                player.eye().y,
+                player.eye().z,
+                player.position.x,
+                player.position.y,
+                player.position.z,
+                state.selected + 1,
+                selected_name,
+            );
+        } else {
+            text.0 = format!(
+                "WASD move | Space up/jump | F fly/walk | LMB break | RMB place\n\
+                 selected {} ({}) | F3 debug | Esc cursor | R respawn",
+                state.selected + 1,
+                selected_name
+            );
+        }
+    }
+
+    for (slot, mut border) in &mut slots {
+        let color = if slot.0 == state.selected {
+            Color::srgb(1.0, 0.82, 0.22)
+        } else {
+            Color::srgba(0.0, 0.0, 0.0, 0.7)
+        };
+        *border = BorderColor::all(color);
+    }
+}
