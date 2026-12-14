@@ -2,3 +2,4 @@
 /.direnv
 /*.log
 __pycache__
+reconnect_token
