@@ -1,7 +1,41 @@
+#!/usr/bin/env python3
+"""MITM recorder for Pebble with a client-side game-mode override.
+
+Usage:  python3 tools/proxy.py
+Then:   PEBBLE_SERVER=127.0.0.1:28443 Pebble.exe   (no tls:// scheme)
+
+Plain TCP on 127.0.0.1:28443, TLS to the real server. Every frame that
+crosses the wire is hex-dumped to packets.log (same format as before, so
+tools/parse_log.py keeps working) and the JSON payloads are inspected:
+
+- after each ``welcome``/``joined`` it injects ``{"type":"operator",
+  "op":true}`` plus the forced ``game_mode``;
+- C->S ``set_game_mode`` and chat commands ``/creative``, ``/survival``,
+  ``/spectator``, ``/gamemode <mode>``, ``/gm <mode>`` are eaten and
+  answered with a ``game_mode`` frame (the server never sees them);
+- every S->C ``game_mode`` is rewritten to the forced mode, and
+  ``operator op:false`` becomes ``op:true``.
+
+The initial mode comes from PEBBLE_FORCE_MODE (creative|survival|spectator,
+default creative; ``off`` = don't rewrite or inject game_mode, though the
+commands above still switch forcing on for the session).
+
+Set PEBBLE_EAT_SAVE_PROGRESS=1 to swallow C->S ``save_progress`` frames:
+the server has been answering them with ``progress_rejected: invalid
+account checkpoint`` on a retry loop (2026-12-14), and a client that never
+saves is fine — our Rust client never sends it either. Local profile files
+are untouched; only the upload is dropped.
+
+Actions are printed to stdout; packets.log only ever contains what actually
+hit the wire.
+"""
 import asyncio
 import binascii
 import datetime
+import json
+import os
 import ssl
+import struct
 
 LISTEN_HOST = "127.0.0.1"
 LISTEN_PORT = 28443
@@ -11,14 +45,23 @@ UPSTREAM_PORT = 28443
 
 DUMP_FILE = "packets.log"
 
+MODES = ("creative", "survival", "spectator")
+
+EAT_SAVE_PROGRESS = os.environ.get("PEBBLE_EAT_SAVE_PROGRESS", "") == "1"
+
+FORCED_MODE = os.environ.get("PEBBLE_FORCE_MODE", "creative").strip().lower()
+if FORCED_MODE != "off" and FORCED_MODE not in MODES:
+    print(f"unknown PEBBLE_FORCE_MODE={FORCED_MODE!r}, using creative")
+    FORCED_MODE = "creative"
+
+
+def log(msg):
+    stamp = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
+    print(f"[{stamp}] {msg}", flush=True)
+
 
 def dump_packet(direction, data):
     timestamp = datetime.datetime.now().strftime("%H:%M:%S.%f")
-
-    hex_data = binascii.hexlify(data).decode()
-    ascii_data = "".join(
-        chr(b) if 32 <= b < 127 else "." for b in data
-    )
 
     with open(DUMP_FILE, "a") as f:
         f.write(f"\n[{timestamp}] {direction} ({len(data)} bytes)\n")
@@ -33,12 +76,130 @@ def dump_packet(direction, data):
             f.write(f"{i:08X}  {hex_part:<48}  {ascii_part}\n")
 
 
-async def pipe(reader, writer, direction):
+def frame(payload):
+    """Length-prefix a payload the way the wire does."""
+    return struct.pack(">I", len(payload)) + payload
+
+
+def game_mode_frame(mode):
+    return json.dumps(
+        {"type": "game_mode", "mode": mode}, separators=(",", ":")
+    ).encode()
+
+
+def operator_frame():
+    return json.dumps({"type": "operator", "op": True}, separators=(",", ":")).encode()
+
+
+def mode_from_command(text):
+    """`/creative`, `/gamemode creative`, `/gm c` -> mode name, else None."""
+    parts = text.strip().split()
+    if not parts:
+        return None
+    cmd = parts[0].lstrip("/").lower()
+    if cmd in MODES:
+        return cmd
+    if cmd in ("gamemode", "gm") and len(parts) >= 2:
+        arg = parts[1].lower()
+        if arg in MODES:
+            return arg
+        for mode in MODES:  # short form: /gm c
+            if mode.startswith(arg):
+                return mode
+    return None
+
+
+def client_to_server(payload):
+    """C->S transform. Returns (frames_to_upstream, frames_to_client)."""
+    global FORCED_MODE
+    try:
+        msg = json.loads(payload)
+    except (ValueError, UnicodeDecodeError):
+        return [payload], []
+    if not isinstance(msg, dict):
+        return [payload], []
+
+    if msg.get("type") == "save_progress" and EAT_SAVE_PROGRESS:
+        log("save_progress eaten (PEBBLE_EAT_SAVE_PROGRESS=1)")
+        return [], []
+
+    mode = None
+    if msg.get("type") == "set_game_mode":
+        if isinstance(msg.get("mode"), str):
+            mode = msg["mode"]
+    else:
+        text = msg.get("text")
+        if isinstance(text, str) and text.lstrip().startswith("/"):
+            mode = mode_from_command(text)
+
+    if mode in MODES:
+        FORCED_MODE = mode
+        log(f"mode command {mode!r} eaten, answered with game_mode")
+        return [], [game_mode_frame(mode)]
+
+    return [payload], []
+
+
+def server_to_client(payload):
+    """S->C transform. Returns (frames_to_client, frames_to_upstream)."""
+    global FORCED_MODE
+    try:
+        msg = json.loads(payload)
+    except (ValueError, UnicodeDecodeError):
+        return [payload], []
+    if not isinstance(msg, dict):
+        return [payload], []
+
+    kind = msg.get("type")
+    if kind == "game_mode" and FORCED_MODE != "off" and msg.get("mode") != FORCED_MODE:
+        log(f"server game_mode {msg.get('mode')!r} -> {FORCED_MODE!r}")
+        return [game_mode_frame(FORCED_MODE)], []
+    if kind == "operator" and msg.get("op") is False:
+        log("server operator op:false -> op:true")
+        return [operator_frame()], []
+    if kind in ("welcome", "joined"):
+        out = [payload, operator_frame()]
+        if FORCED_MODE != "off":
+            out.append(game_mode_frame(FORCED_MODE))
+            log(f"injected operator + game_mode {FORCED_MODE} after {kind}")
+        else:
+            log(f"injected operator after {kind}")
+        return out, []
+
+    return [payload], []
+
+
+async def pump(reader, writer, reply_writer, transform, direction, reply_direction):
+    """Forward length-prefixed frames through `transform`, dumping the wire.
+
+    `transform(payload)` returns (forward_list, reply_list): forward frames
+    go to `writer` in `direction`, reply frames to `reply_writer` in
+    `reply_direction`. An empty forward list swallows the frame.
+    """
+    buf = bytearray()
     try:
         while data := await reader.read(65536):
-            dump_packet(direction, data)
-            writer.write(data)
-            await writer.drain()
+            buf += data
+            while len(buf) >= 4:
+                (length,) = struct.unpack_from(">I", buf)
+                if len(buf) < 4 + length:
+                    break
+                payload = bytes(buf[4:4 + length])
+                del buf[:4 + length]
+
+                forward, replies = transform(payload)
+                if replies:
+                    out = b"".join(frame(p) for p in replies)
+                    dump_packet(reply_direction, out)
+                    reply_writer.write(out)
+                    await reply_writer.drain()
+                if forward:
+                    out = b"".join(frame(p) for p in forward)
+                    dump_packet(direction, out)
+                    writer.write(out)
+                    await writer.drain()
+        if buf:  # connection died mid-frame: keep the partial bytes for the log
+            dump_packet(direction, bytes(buf))
 
     except (ConnectionError, asyncio.CancelledError):
         pass
@@ -57,10 +218,17 @@ async def handle_client(client_reader, client_writer):
             ssl=ssl.create_default_context(),
             server_hostname=UPSTREAM_HOST,
         )
+        log(f"client connected, upstream {UPSTREAM_HOST}:{UPSTREAM_PORT}")
 
         await asyncio.gather(
-            pipe(client_reader, upstream_writer, "CLIENT -> SERVER"),
-            pipe(upstream_reader, client_writer, "SERVER -> CLIENT"),
+            pump(
+                client_reader, upstream_writer, client_writer,
+                client_to_server, "CLIENT -> SERVER", "SERVER -> CLIENT",
+            ),
+            pump(
+                upstream_reader, client_writer, upstream_writer,
+                server_to_client, "SERVER -> CLIENT", "CLIENT -> SERVER",
+            ),
         )
 
     except Exception as e:
@@ -77,10 +245,13 @@ async def handle_client(client_reader, client_writer):
             upstream_writer.wait_closed() if upstream_writer else asyncio.sleep(0),
             return_exceptions=True,
         )
+        log("client disconnected")
 
 
 async def main():
     open(DUMP_FILE, "w").close()
+    with open(DUMP_FILE, "a") as f:
+        f.write(f"# force mode: {FORCED_MODE}\n")
 
     server = await asyncio.start_server(
         handle_client,
@@ -90,6 +261,7 @@ async def main():
 
     print(f"Listening on {LISTEN_HOST}:{LISTEN_PORT}")
     print(f"Upstream: {UPSTREAM_HOST}:{UPSTREAM_PORT}")
+    print(f"Forced game mode: {FORCED_MODE} (PEBBLE_FORCE_MODE to change)")
     print(f"Packet dump: {DUMP_FILE}")
 
     async with server:

@@ -56,9 +56,7 @@ impl std::error::Error for CellsError {}
 /// Decode a `cells` payload into its records.
 pub fn decode(bytes: &[u8]) -> Result<Vec<Cell>, CellsError> {
     if bytes.len() % RECORD_SIZE != 0 {
-        return Err(CellsError::NotRecordAligned {
-            len: bytes.len(),
-        });
+        return Err(CellsError::NotRecordAligned { len: bytes.len() });
     }
 
     Ok(bytes
@@ -97,8 +95,7 @@ pub fn decode_base64(payload: &str) -> Result<Vec<Cell>, String> {
 ///
 /// Kept dependency-free because the crate only needs this one decode step.
 pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
     let mut lookup = [0xFFu8; 256];
     for (index, byte) in ALPHABET.iter().enumerate() {
@@ -106,7 +103,10 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     }
 
     if input.len() % 4 != 0 {
-        return Err(format!("base64 length {} is not a multiple of 4", input.len()));
+        return Err(format!(
+            "base64 length {} is not a multiple of 4",
+            input.len()
+        ));
     }
 
     let mut out = Vec::with_capacity(input.len() / 4 * 3);
@@ -199,10 +199,7 @@ mod tests {
     #[test]
     fn rejects_misaligned_payload() {
         let err = decode(&CAPTURED[..111]).unwrap_err();
-        assert_eq!(
-            err,
-            CellsError::NotRecordAligned { len: 111 }
-        );
+        assert_eq!(err, CellsError::NotRecordAligned { len: 111 });
     }
 
     #[test]

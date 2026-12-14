@@ -1,9 +1,13 @@
 //! Block palette and material metadata.
 //!
-//! Pebble's wire `state` value is `material << 4 | variant` (see docs/ITEMS.md).
-//! The exact numeric material ids are only partially reversed, so the world
-//! generator uses this local palette and `from_pebble_state` provides a
-//! best-effort bridge for protocol integration later.
+//! Pebble's wire `state` packs a registry index, a sub-index and a variant
+//! nibble: `state = (index << 6) | (sub << 4) | var`, so `material = state >> 4`
+//! is `4 × index + sub` (see the "Block ids" section of PROTOCOL.md). The ids below
+//! were verified against build 2026121207 by capturing the official client
+//! placing known blocks through `tools/proxy.py` (2026-12-14). The world
+//! generator keeps using this local palette; `from_pebble_state` /
+//! `to_pebble_state` bridge it to the wire, falling back to stone for blocks
+//! the wire has never carried.
 
 pub type BlockId = u8;
 
@@ -162,7 +166,7 @@ pub static BLOCKS: [BlockDef; BLOCK_COUNT] = [
         false,
     ),
     def(
-        "Planks",
+        "Oak Planks",
         RenderKind::Opaque,
         true,
         [182, 144, 94],
@@ -172,7 +176,7 @@ pub static BLOCKS: [BlockDef; BLOCK_COUNT] = [
         false,
     ),
     def(
-        "Log",
+        "Oak Log",
         RenderKind::Opaque,
         true,
         [168, 136, 88],
@@ -272,7 +276,7 @@ pub static BLOCKS: [BlockDef; BLOCK_COUNT] = [
         false,
     ),
     def(
-        "Bricks",
+        "Stone Bricks",
         RenderKind::Opaque,
         true,
         [154, 90, 76],
@@ -342,7 +346,7 @@ pub static BLOCKS: [BlockDef; BLOCK_COUNT] = [
         true,
     ),
     def(
-        "Mossy Stone",
+        "Mossy Cobblestone",
         RenderKind::Opaque,
         true,
         [104, 128, 92],
@@ -467,41 +471,82 @@ pub fn srgb_to_linear(c: u8) -> f32 {
     }
 }
 
-/// Best-effort bridge from a wire `state` to a local block id.
+/// Convert a wire `state` to a local block id.
 ///
-/// `state == 0` is air. Known material ids observed in captures:
-/// 200 = dirt, 201 = grass. Everything else falls back based on height-free
-/// heuristics until the material registry is fully reversed.
+/// `state == 0` is air. The mapping is capture-verified against build
+/// 2026121207: the official client placed each block through
+/// `tools/proxy.py` and the emitted `edit_blocks` states were matched to the
+/// blocks on screen (2026-12-14). `material = state >> 4` is
+/// `4 × registry_index + sub`; the variant nibble (rotation, door open bit)
+/// does not change which block it is and is ignored here.
+///
+/// Door halves (materials 200/201) render as planks because the local palette
+/// has no door. Everything else falls back to stone so unknown edits stay
+/// visible: that covers terrain-only ids never seen on the wire (water, gravel,
+/// ores, leaves, lava), bedrock (its placement was not captured — it does not
+/// persist between sessions), and diamond ore / tall grass (which do not exist
+/// in the game).
 #[allow(dead_code)]
 pub fn from_pebble_state(state: u16) -> BlockId {
     if state == 0 {
         return AIR;
     }
-    let material = state >> 4;
-    let variant = (state & 0xF) as u8;
-    match material {
+    match state >> 4 {
         0 => AIR,
-        200 => DIRT,
-        201 => GRASS,
-        202 => SAND,
-        203 => STONE,
-        204 => COBBLESTONE,
-        205 => PLANKS,
-        206 => LOG,
-        207 => LEAVES,
-        208 => WATER,
-        209 => GLASS,
-        210 => SNOW,
-        211 => BRICKS,
-        212 => OBSIDIAN,
-        213 => GRAVEL,
-        214 => SANDSTONE,
-        _ => {
-            // Unmapped material: keep a stable, non-air block so edits remain visible.
-            let _ = variant;
-            STONE
-        }
+        4 => STONE,          // index 1
+        8 => COBBLESTONE,    // 2
+        12 => DIRT,          // 3
+        16 => GRASS,         // 4
+        20 => SAND,          // 5
+        24 => PLANKS,        // 6
+        28 => LOG,           // 7
+        32 => GLASS,         // 8
+        40 => TORCH,         // 10
+        192 => MOSSY_STONE,  // 48
+        200 | 201 => PLANKS, // 50: Wooden Door bottom / top
+        228 => SANDSTONE,    // 57
+        340 => SNOW,         // 85
+        388 => CACTUS,       // 97
+        420 => BRICKS,       // 105
+        824 => OBSIDIAN,     // 206
+        850 => FLOWER,       // 212 sub 2
+        _ => STONE,
     }
+}
+
+/// Inverse of [`from_pebble_state`] for the local palette: the wire `state`
+/// to upload for a locally placed block.
+///
+/// Every state here matches what the official client emitted for the same
+/// block in the 2026-12-14 capture: fresh placements use variant 0 except the
+/// flower, which the official client sent as `13604` (variant 4). Palette
+/// blocks with no wire id yet (gravel, leaves, water, bedrock, ores, lava,
+/// tall grass) fall back to stone so the edit stays visible on both sides
+/// instead of uploading an unverified material.
+pub fn to_pebble_state(id: BlockId) -> u16 {
+    if id == AIR {
+        return 0;
+    }
+    let (material, variant): (u16, u16) = match id {
+        STONE => (4, 0),
+        COBBLESTONE => (8, 0),
+        DIRT => (12, 0),
+        GRASS => (16, 0),
+        SAND => (20, 0),
+        PLANKS => (24, 0),
+        LOG => (28, 0),
+        GLASS => (32, 0),
+        TORCH => (40, 0),
+        MOSSY_STONE => (192, 0),
+        SANDSTONE => (228, 0),
+        SNOW => (340, 0),
+        CACTUS => (388, 0),
+        BRICKS => (420, 0),
+        OBSIDIAN => (824, 0),
+        FLOWER => (850, 4),
+        _ => (4, 0),
+    };
+    (material << 4) | variant
 }
 
 #[cfg(test)]
@@ -521,6 +566,103 @@ mod tests {
             if id != AIR {
                 assert_ne!(texture_indices(id), [0, 0, 0], "block {id} has no tile");
             }
+        }
+    }
+
+    #[test]
+    fn pebble_state_round_trips_for_mapped_blocks() {
+        assert_eq!(to_pebble_state(AIR), 0);
+        for id in [
+            STONE,
+            COBBLESTONE,
+            DIRT,
+            GRASS,
+            SAND,
+            PLANKS,
+            LOG,
+            GLASS,
+            TORCH,
+            MOSSY_STONE,
+            SANDSTONE,
+            SNOW,
+            CACTUS,
+            BRICKS,
+            OBSIDIAN,
+            FLOWER,
+        ] {
+            let state = to_pebble_state(id);
+            assert_eq!(from_pebble_state(state), id, "block {id} state {state}");
+        }
+    }
+
+    #[test]
+    fn wire_states_from_the_material_capture_decode_correctly() {
+        // Exact states the official client emitted while placing known
+        // blocks through tools/proxy.py (2026-12-14, build 2026121207).
+        assert_eq!(from_pebble_state(0), AIR);
+        assert_eq!(from_pebble_state(64), STONE);
+        assert_eq!(from_pebble_state(128), COBBLESTONE);
+        assert_eq!(from_pebble_state(192), DIRT);
+        assert_eq!(from_pebble_state(256), GRASS);
+        assert_eq!(from_pebble_state(320), SAND);
+        assert_eq!(from_pebble_state(384), PLANKS);
+        assert_eq!(from_pebble_state(448), LOG);
+        assert_eq!(from_pebble_state(512), GLASS);
+        assert_eq!(from_pebble_state(640), TORCH);
+        // Pre-existing torch with variant 2 (rotation) — variant is ignored.
+        assert_eq!(from_pebble_state(642), TORCH);
+        assert_eq!(from_pebble_state(3072), MOSSY_STONE);
+        // Wooden Door: material 200 (bottom) / 201 (top);
+        // variant = rotation (0-3) + 4 x open, observed 0..7.
+        assert_eq!(from_pebble_state(3200), PLANKS); // closed, var 0
+        assert_eq!(from_pebble_state(3216), PLANKS); // top, var 0
+        assert_eq!(from_pebble_state(3206), PLANKS); // open, var 6
+        assert_eq!(from_pebble_state(3222), PLANKS); // top, open, var 6
+        assert_eq!(from_pebble_state(3648), SANDSTONE);
+        assert_eq!(from_pebble_state(5440), SNOW);
+        assert_eq!(from_pebble_state(6208), CACTUS);
+        assert_eq!(from_pebble_state(6720), BRICKS);
+        assert_eq!(from_pebble_state(13184), OBSIDIAN);
+        assert_eq!(from_pebble_state(13604), FLOWER);
+    }
+
+    #[test]
+    fn fresh_placements_use_capture_verified_states() {
+        assert_eq!(to_pebble_state(STONE), 64);
+        assert_eq!(to_pebble_state(COBBLESTONE), 128);
+        assert_eq!(to_pebble_state(DIRT), 192);
+        assert_eq!(to_pebble_state(GRASS), 256);
+        assert_eq!(to_pebble_state(SAND), 320);
+        assert_eq!(to_pebble_state(PLANKS), 384);
+        assert_eq!(to_pebble_state(LOG), 448);
+        assert_eq!(to_pebble_state(GLASS), 512);
+        assert_eq!(to_pebble_state(TORCH), 640);
+        assert_eq!(to_pebble_state(MOSSY_STONE), 3072);
+        assert_eq!(to_pebble_state(SANDSTONE), 3648);
+        assert_eq!(to_pebble_state(SNOW), 5440);
+        assert_eq!(to_pebble_state(CACTUS), 6208);
+        assert_eq!(to_pebble_state(BRICKS), 6720);
+        assert_eq!(to_pebble_state(OBSIDIAN), 13184);
+        // The official client sends variant 4 when placing a flower.
+        assert_eq!(to_pebble_state(FLOWER), 13604);
+        // Palette blocks with no wire id fall back to stone (visible both sides).
+        for id in [
+            GRAVEL,
+            LEAVES,
+            WATER,
+            BEDROCK,
+            COAL_ORE,
+            IRON_ORE,
+            GOLD_ORE,
+            DIAMOND_ORE,
+            LAVA,
+            TALL_GRASS,
+        ] {
+            assert_eq!(
+                to_pebble_state(id),
+                64,
+                "block {id} should fall back to stone"
+            );
         }
     }
 }

@@ -1,18 +1,22 @@
-//! Pebble graphical client: Bevy + `bevy_voxel_world` milestone.
+//! Pebble graphical client: Bevy + `bevy_voxel_world`.
 //!
-//! This binary renders an approximate local Pebble world so the camera, voxel
-//! engine, block interaction and UI can be exercised without the network
-//! protocol. The server's `(seed, terrain)` key and edit overlay will be wired
-//! in later; see `README.md` for the integration plan.
+//! Offline (`cargo run`) renders a deterministic approximation of a Pebble
+//! world. Online (`cargo run -- --online`) connects to the official server,
+//! builds the world from `welcome.home_seed`, applies the server's edit
+//! overlay and uploads local edits; see `network.rs` and `PROTOCOL.md`.
 
 mod blocks;
+mod network;
 mod protocol;
 mod terrain;
 
 use std::collections::HashMap;
+#[cfg(test)]
 use std::io::{Read, Write};
+#[cfg(test)]
 use std::net::TcpStream;
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::{Duration, Instant};
 
 use bevy::image::ImagePlugin;
@@ -24,11 +28,15 @@ use bevy_voxel_world::custom_meshing::CHUNK_SIZE_F;
 use bevy_voxel_world::prelude::*;
 
 use blocks::BlockId;
+#[cfg(test)]
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+#[cfg(test)]
 use serde_json::{Value, json};
 use terrain::{MAX_HEIGHT, Terrain};
 
+#[cfg(test)]
 use crate::protocol::codec::PacketCodec;
+use network::{NetCommand, NetEvent, NetHandle, RealmBounds};
 
 const EYE_HEIGHT: f32 = 1.62;
 const PLAYER_RADIUS: f32 = 0.3;
@@ -200,6 +208,19 @@ impl Default for ClientState {
 #[derive(Resource, Default)]
 struct TargetBlock(Option<IVec3>);
 
+/// Connection state for the debug overlay; maintained by `net_sync`.
+#[derive(Resource, Default)]
+struct NetStatus {
+    connected: bool,
+    revision: Option<u64>,
+    message: String,
+}
+
+/// Online-mode session handle. Always inserted as a resource; the inner
+/// option is `None` in offline mode.
+#[derive(Resource)]
+struct Net(Option<NetHandle>);
+
 #[derive(Component)]
 struct CameraMarker;
 
@@ -216,15 +237,60 @@ struct HotbarSlot(usize);
 struct OutlineSegment(u8);
 
 fn main() {
-    let (seed, show_help) = parse_args();
-    if show_help {
+    let args = parse_args();
+    if args.show_help {
         print_help();
         return;
+    }
+
+    let mut seed = args.seed;
+    let mut net: Option<NetHandle> = None;
+    let mut online_label = String::new();
+
+    if args.online {
+        let token = match network::load_token() {
+            Ok(token) => token,
+            Err(err) => {
+                eprintln!("pebble_client: {err:#}");
+                return;
+            }
+        };
+        match network::connect(&args.name, &token, RealmBounds::square(args.world_size)) {
+            Ok((info, handle)) => {
+                seed = fold_seed(info.home_seed);
+                online_label = info.player_name.clone();
+                println!(
+                    "pebble_client: online as {} ({}) | home seed {} terrain {}",
+                    info.player_name, info.player_id, info.home_seed, info.home_terrain
+                );
+                if info.reconnect != token {
+                    match std::fs::write("reconnect_token", format!("{}\n", info.reconnect)) {
+                        Ok(()) => println!(
+                            "pebble_client: reconnect token rotated; saved to reconnect_token"
+                        ),
+                        Err(err) => eprintln!(
+                            "pebble_client: could not save rotated reconnect token: {err}"
+                        ),
+                    }
+                }
+                net = Some(handle);
+            }
+            Err(err) => {
+                eprintln!("pebble_client: could not connect: {err:#}");
+                return;
+            }
+        }
     }
 
     let terrain = Terrain::new(seed);
     let spawn = terrain.spawn_position();
     println!("pebble_client: seed {seed}, spawn {spawn:?}");
+
+    let window_title = if online_label.is_empty() {
+        format!("Pebble Client - world seed {seed}")
+    } else {
+        format!("Pebble Client - {online_label} (seed {seed})")
+    };
 
     App::new()
         .insert_resource(ClearColor(Color::srgb(0.55, 0.72, 0.92)))
@@ -236,11 +302,13 @@ fn main() {
         .insert_resource(Player::new(spawn))
         .insert_resource(ClientState::default())
         .insert_resource(TargetBlock::default())
+        .insert_resource(Net(net))
+        .insert_resource(NetStatus::default())
         .add_plugins(
             DefaultPlugins
                 .set(WindowPlugin {
                     primary_window: Some(Window {
-                        title: format!("Pebble Client - world seed {seed}"),
+                        title: window_title,
                         resolution: WindowResolution::new(1280, 720),
                         ..default()
                     }),
@@ -263,6 +331,8 @@ fn main() {
                 target_and_interact,
                 hotbar_input,
                 update_target_outline,
+                net_sync,
+                net_pose,
                 update_ui,
             )
                 .chain(),
@@ -270,12 +340,31 @@ fn main() {
         .run();
 }
 
-fn parse_args() -> (u32, bool) {
+/// Fold the server's u64 seed into the u32 the local terrain generator takes.
+///
+/// The local terrain is an approximation of Pebble's real generator either
+/// way; this only has to be stable per realm.
+fn fold_seed(seed: u64) -> u32 {
+    (seed as u32) ^ ((seed >> 32) as u32)
+}
+
+struct Args {
+    seed: u32,
+    online: bool,
+    name: String,
+    world_size: i32,
+    show_help: bool,
+}
+
+fn parse_args() -> Args {
     let mut seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as u32)
         .unwrap_or(1)
         ^ (std::process::id().rotate_left(7));
+    let mut online = false;
+    let mut name = "qwen".to_string();
+    let mut world_size = network::DEFAULT_WORLD_SIZE;
     let mut show_help = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -288,17 +377,48 @@ fn parse_args() -> (u32, bool) {
                     }
                 }
             }
+            "--online" | "-o" => online = true,
+            "--name" => {
+                if let Some(value) = args.next() {
+                    name = value;
+                } else {
+                    eprintln!("--name needs a value");
+                }
+            }
+            "--world-size" => {
+                if let Some(value) = args.next() {
+                    match value.parse::<i32>() {
+                        Ok(value) if value >= 2 => world_size = value,
+                        Ok(_) => eprintln!("--world-size must be at least 2"),
+                        Err(_) => eprintln!("ignoring invalid world size: {value}"),
+                    }
+                } else {
+                    eprintln!("--world-size needs a value");
+                }
+            }
             "--help" | "-h" => show_help = true,
             other => eprintln!("ignoring unknown argument: {other}"),
         }
     }
-    (seed, show_help)
+    Args {
+        seed,
+        online,
+        name,
+        world_size,
+        show_help,
+    }
 }
 
 fn print_help() {
     println!(
-        "pebble-client (Bevy + bevy_voxel_world milestone)\n\n\
-         USAGE:\n    pebble-client [--seed N]\n\n\
+        "pebble-client (Bevy + bevy_voxel_world)\n\n\
+         USAGE:\n    pebble-client [--seed N] [--online] [--name NAME] [--world-size N]\n\n\
+         OPTIONS:\n\
+             --seed N        offline world seed (default: time-derived)\n\
+             --online, -o    join the official server at pebbleworlds.com\n\
+             --name NAME     account name for --online (default: qwen)\n\
+             --world-size N  horizontal wrap size of the home realm for\n\
+                             --online (default: 384; differs per account)\n\n\
          CONTROLS:\n\
              Mouse           look (cursor is locked on launch)\n\
              WASD            move\n\
@@ -312,8 +432,10 @@ fn print_help() {
              F3              toggle debug overlay\n\
              Esc             release cursor (click to recapture)\n\
              R               respawn at the computed spawn point\n\n\
-         The network protocol is not wired in yet. Terrain is a deterministic\n\
-         approximation; server block edits will be applied on top of it later."
+         Online mode reads the 64-hex reconnect token from ./reconnect_token\n\
+         (or $PEBBLE_RECONNECT) and applies the server's edit overlay on top\n\
+         of the approximated terrain. Offline terrain is a deterministic\n\
+         approximation of Pebble's world generator."
     );
 }
 
@@ -662,6 +784,7 @@ fn target_and_interact(
     camera: Query<&Transform, With<CameraMarker>>,
     mut target: ResMut<TargetBlock>,
     mut world: VoxelWorld<MainWorld>,
+    net: Res<Net>,
 ) {
     let Ok(transform) = camera.single() else {
         return;
@@ -693,6 +816,12 @@ fn target_and_interact(
         if let WorldVoxel::Solid(block) = world.get_voxel(position) {
             if block != blocks::BEDROCK {
                 world.set_voxel(position, WorldVoxel::Air);
+                if let Some(handle) = &net.0 {
+                    handle.send(NetCommand::Edit {
+                        position: position.to_array(),
+                        state: 0,
+                    });
+                }
             }
         }
     }
@@ -715,6 +844,12 @@ fn target_and_interact(
         ) {
             let block = state.hotbar[state.selected];
             world.set_voxel(position, WorldVoxel::Solid(block));
+            if let Some(handle) = &net.0 {
+                handle.send(NetCommand::Edit {
+                    position: position.to_array(),
+                    state: blocks::to_pebble_state(block),
+                });
+            }
         }
     }
 }
@@ -813,6 +948,7 @@ fn update_ui(
     state: Res<ClientState>,
     target: Res<TargetBlock>,
     time: Res<Time>,
+    status: Res<NetStatus>,
     mut debug_text: Query<&mut Text, With<DebugText>>,
     mut selected_label: Query<&mut Text, (With<SelectedLabel>, Without<DebugText>)>,
     mut slots: Query<(&HotbarSlot, &mut BorderColor)>,
@@ -832,12 +968,22 @@ fn update_ui(
                 .0
                 .map(|position| format!("{}, {}, {}", position.x, position.y, position.z))
                 .unwrap_or_else(|| "none".to_string());
+            let net_line = if status.message.is_empty() && status.revision.is_none() {
+                "net: offline".to_string()
+            } else {
+                let revision = status
+                    .revision
+                    .map(|revision| format!(" (rev {revision})"))
+                    .unwrap_or_default();
+                format!("net: {}{revision}", status.message)
+            };
             text.0 = format!(
                 "Pebble Client (Bevy voxel milestone)\n\
                  {fps:5.1} fps | {mode} | eye {:.1}, {:.1}, {:.1}\n\
                  feet {:.1}, {:.1}, {:.1}\n\
                  target {target}\n\
-                 selected {} ({})\n\n\
+                 selected {} ({})\n\
+                 {net_line}\n\n\
                  WASD move | Space up/jump | Ctrl down | Shift sprint\n\
                  F fly/walk | LMB break | RMB place | 1-9/wheel hotbar\n\
                  F3 debug | Esc release cursor | R respawn",
@@ -871,6 +1017,103 @@ fn update_ui(
 }
 
 // ---------------------------------------------------------------------------
+// Online mode: drain worker events, apply server edits, report movement.
+// ---------------------------------------------------------------------------
+
+fn net_sync(
+    mut world: VoxelWorld<MainWorld>,
+    net: Res<Net>,
+    mut status: ResMut<NetStatus>,
+    mut pending: Local<Vec<NetEvent>>,
+    mut exit: MessageReader<AppExit>,
+) {
+    let Some(handle) = &net.0 else {
+        return;
+    };
+
+    pending.clear();
+    handle.drain(&mut pending);
+
+    for event in pending.drain(..) {
+        match event {
+            NetEvent::Joined {
+                terrain,
+                revision,
+                editable,
+            } => {
+                status.connected = true;
+                status.revision = Some(revision);
+                status.message =
+                    format!("joined home realm (terrain {terrain}, editable {editable})");
+            }
+            NetEvent::Snapshot {
+                revision,
+                cells,
+                complete,
+            } => {
+                let count = cells.len();
+                for (position, state) in &cells {
+                    apply_wire_state(&mut world, *position, *state);
+                }
+                status.revision = Some(revision);
+                status.message = if complete {
+                    format!("snapshot: {count} edited cells")
+                } else {
+                    format!("snapshot page incomplete: {count} cells so far")
+                };
+            }
+            NetEvent::BlocksChanged { revision, edits } => {
+                for (position, state) in &edits {
+                    apply_wire_state(&mut world, *position, *state);
+                }
+                status.revision = Some(revision);
+            }
+            NetEvent::Error(message) => {
+                status.message = format!("server: {message}");
+                println!("pebble_client: server error: {message}");
+            }
+            NetEvent::Disconnected(message) => {
+                status.connected = false;
+                status.message = format!("disconnected: {message}");
+                println!("pebble_client: disconnected: {message}");
+            }
+        }
+    }
+
+    for _ in exit.read() {
+        handle.send(NetCommand::Leave);
+        handle.send(NetCommand::Shutdown);
+    }
+}
+
+/// Apply a wire `state` to the voxel world through the local block bridge.
+fn apply_wire_state(world: &mut VoxelWorld<MainWorld>, position: [i32; 3], state: u16) {
+    let block = blocks::from_pebble_state(state);
+    let voxel = if block == blocks::AIR {
+        WorldVoxel::Air
+    } else {
+        WorldVoxel::Solid(block)
+    };
+    world.set_voxel(IVec3::new(position[0], position[1], position[2]), voxel);
+}
+
+/// Report movement to the server at ~10 Hz, matching captured cadence.
+fn net_pose(player: Res<Player>, net: Res<Net>, time: Res<Time>, mut accumulator: Local<f32>) {
+    let Some(handle) = &net.0 else {
+        return;
+    };
+    *accumulator += time.delta_secs();
+    if *accumulator < 0.1 {
+        return;
+    }
+    *accumulator = 0.0;
+    handle.send(NetCommand::Pose {
+        position: [player.position.x, player.position.y, player.position.z],
+        yaw: player.yaw,
+    });
+}
+
+// ---------------------------------------------------------------------------
 // Live protocol verification against the official server.
 //
 // `cargo test --release -- --ignored --nocapture cells`
@@ -881,20 +1124,37 @@ fn update_ui(
 // handshake is rejected. See AGENTS.md for the token sources.
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 const LIVE_NAME: &str = "qwen";
+#[cfg(test)]
 const LIVE_RECONNECT: &str = include_str!("../reconnect_token");
+
+/// `include_str!` keeps the file's trailing newline; the wire token must be
+/// exactly 64 hex characters, so trim at use sites.
+#[cfg(test)]
+fn live_token() -> &'static str {
+    LIVE_RECONNECT.trim()
+}
+#[cfg(test)]
 const LIVE_BUILD: u64 = 2026121207;
+#[cfg(test)]
 const LIVE_SERVER: &str = "pebbleworlds.com";
+#[cfg(test)]
 const LIVE_PORT: u16 = 28443;
 
+#[cfg(test)]
 type LiveStream = StreamOwned<ClientConnection, TcpStream>;
 
+#[cfg(test)]
 fn live_connect() -> anyhow::Result<LiveStream> {
     let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-    let config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
 
     let tcp = TcpStream::connect((LIVE_SERVER, LIVE_PORT))?;
     tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -906,6 +1166,7 @@ fn live_connect() -> anyhow::Result<LiveStream> {
     Ok(StreamOwned::new(connection, tcp))
 }
 
+#[cfg(test)]
 fn live_send(stream: &mut LiveStream, packet: &Value) -> anyhow::Result<()> {
     let encoded = PacketCodec::encode(packet).map_err(|err| anyhow::anyhow!("{err:?}"))?;
     stream.write_all(&encoded)?;
@@ -915,6 +1176,7 @@ fn live_send(stream: &mut LiveStream, packet: &Value) -> anyhow::Result<()> {
 /// Read frames until one of type `want` arrives, ignoring everything else.
 ///
 /// Fails fast on `error`, `update_required` and `blocks_rejected`.
+#[cfg(test)]
 fn live_recv(
     stream: &mut LiveStream,
     codec: &mut PacketCodec,
@@ -960,6 +1222,7 @@ fn live_recv(
 }
 
 /// Request the realm's block snapshot and decode its `cells` overlay.
+#[cfg(test)]
 fn live_snapshot(
     stream: &mut LiveStream,
     codec: &mut PacketCodec,
@@ -1002,6 +1265,7 @@ fn live_snapshot(
     Ok((revision, cells))
 }
 
+#[cfg(test)]
 fn sorted(cells: &[protocol::cells::Cell]) -> Vec<protocol::cells::Cell> {
     let mut sorted = cells.to_vec();
     sorted.sort_by_key(|cell| (cell.x, cell.z, cell.y));
@@ -1024,7 +1288,7 @@ fn verifies_cells_layout_against_live_server() -> anyhow::Result<()> {
             "version": 4,
             "name": LIVE_NAME,
             "invite": null,
-            "reconnect": LIVE_RECONNECT,
+            "reconnect": live_token(),
             "build": LIVE_BUILD,
         }),
     )?;
@@ -1045,7 +1309,7 @@ fn verifies_cells_layout_against_live_server() -> anyhow::Result<()> {
         welcome["player"]["name"],
         welcome["reconnect"]
             .as_str()
-            .is_some_and(|token| token != LIVE_RECONNECT),
+            .is_some_and(|token| token != live_token()),
     );
 
     // --- join home -------------------------------------------------------
@@ -1194,10 +1458,80 @@ fn verifies_cells_layout_against_live_server() -> anyhow::Result<()> {
         "world was not restored to the baseline overlay"
     );
 
+    // Close the session the way the official client does, so the next live
+    // test does not collide with a lingering session on the same token.
+    live_send(&mut stream, &json!({"type": "leaving", "why": "title"}))?;
+    std::thread::sleep(Duration::from_millis(200));
+
     println!(
         "cells layout verified live: {} records, edit round-trip at {position} restored cleanly",
         baseline.len(),
     );
 
     Ok(())
+}
+
+/// Regression test: `hello.name` must match the token's account.
+///
+/// A valid-format but mismatched name is rejected as
+/// `reconnect credentials were not accepted` (verified solo against the live
+/// server after a gap, with the matching-name control passing). If this test
+/// ever sees a `welcome`, the server started ignoring `name` and the docs
+/// (`README.md`, `PROTOCOL.md`) need updating.
+#[test]
+#[ignore = "Requires an internet connection and the official Pebble server"]
+fn hello_name_must_match_reconnect_account() -> anyhow::Result<()> {
+    let mut stream = live_connect()?;
+    let mut codec = PacketCodec::new();
+
+    live_send(
+        &mut stream,
+        &json!({
+            "type": "hello",
+            "version": 4,
+            "name": "pebble_probe_123",
+            "invite": null,
+            "reconnect": live_token(),
+            "build": LIVE_BUILD,
+        }),
+    )?;
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        while let Some(packet) = codec
+            .decode::<Value>()
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?
+        {
+            match packet["type"].as_str() {
+                Some("welcome") => anyhow::bail!(
+                    "server accepted a mismatched name ({:?}); `name` is now \
+                     ignored - update README.md and PROTOCOL.md",
+                    packet["player"]["name"]
+                ),
+                Some("error") => {
+                    println!("mismatched name rejected as expected: {packet}");
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
+        if Instant::now() >= deadline {
+            anyhow::bail!("no welcome/error within 15s (network problem, not name validation)");
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => anyhow::bail!("server closed the connection without answering"),
+            Ok(read) => codec.feed(&buffer[..read]),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
 }
