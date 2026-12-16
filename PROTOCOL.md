@@ -2,7 +2,7 @@
 
 This document is derived from **live captures of build 2026121207**
 (`logs/join.log`, `logs/leave.log`) and was **round-trip verified against the
-official server** by `verifies_cells_layout_against_live_server` in `src/main.rs`.
+official server** by `verifies_cells_layout_against_live_server` in `src/live_test.rs`.
 
 The community notes in `pebble-re/` were written against builds `2026121203/04`
 and are partly outdated — see [Divergences](#divergences-from-pebble-re-docs).
@@ -23,8 +23,10 @@ cargo test -- --ignored --nocapture cells            # live round-trip (see AGEN
 - [Block ids](#block-ids)
 - [Coordinate space](#coordinate-space)
 - [Profile synchronisation (`progress` / `save_progress`)](#profile-synchronisation-progress--save_progress)
+- [Chat](#chat)
+- [Inventory (inside the profile)](#inventory-inside-the-profile)
 - [Movement, presence, keepalive](#movement-presence-keepalive)
-- [Message inventory (76 types observed)](#message-inventory-76-types-observed)
+- [Message inventory (89 types observed)](#message-inventory-89-types-observed)
 - [Notable small messages](#notable-small-messages)
 - [Divergences from `pebble-re` docs](#divergences-from-pebble-re-docs)
 - [Open questions](#open-questions)
@@ -193,62 +195,115 @@ Evidence for the layout:
 
 ## Block ids
 
-The wire `state` for an edited cell packs a registry index, a sub-index and
-a variant nibble: `state = (index << 6) | (sub << 4) | var`, so
-`material = state >> 4` is `4 × index + sub`. The ids below are
-capture-verified: the official client placed each block through
-`tools/proxy.py` (2026-12-14) and the 31 emitted `edit_blocks` states
-matched the operator's on-screen block list 1:1. States are for `var 0`
-unless noted.
+The wire `state` for a cell packs a 10-bit block id and a 6-bit data field:
+`state = (block_id << 6) | data`, so `material = state >> 4` is
+`4 × block_id + (data >> 4)` (the decode in build 2026121207 is
+`data = state & 63`, `block_id = state >> 6`; see
+`pebble-re/docs/BLOCKS.md`). The states below are capture-verified: the
+official client placed each block through `tools/proxy.py` (2026-12-14) and
+the 31 emitted `edit_blocks` states matched the operator's on-screen block
+list 1:1. States are for `data 0` unless noted.
 
-| state           | index       | block                              |
-| --------------- | ----------- | ---------------------------------- |
-| `0`             | 0           | air                                |
-| `64`            | 1           | stone                              |
-| `128`           | 2           | cobblestone                        |
-| `192`           | 3           | dirt                               |
-| `256`           | 4           | grass                              |
-| `320`           | 5           | sand                               |
-| `384`           | 6           | Oak Planks                         |
-| `448`           | 7           | Oak Log                            |
-| `512`           | 8           | glass                              |
-| `640`           | 10          | torch (pre-existing `642` = var 2) |
-| `3072`          | 48          | Mossy Cobblestone                  |
-| `3200` / `3216` | 50          | Wooden Door bottom / top           |
-| `3648`          | 57          | SandStone                          |
-| `5440`          | 85          | Snow                               |
-| `6208`          | 97          | Cactus                             |
-| `6720`          | 105         | Stone Bricks                       |
-| `13184`         | 206         | Obsidian                           |
-| `13604`         | 212 (sub 2) | Flower (var 4)                     |
+| state           | block id | block                              |
+| --------------- | -------- | ---------------------------------- |
+| `0`             | 0        | air                                |
+| `64`            | 1        | stone                              |
+| `128`           | 2        | cobblestone                        |
+| `192`           | 3        | dirt                               |
+| `256`           | 4        | grass                              |
+| `320`           | 5        | sand                               |
+| `384`           | 6        | Oak Planks                         |
+| `448`           | 7        | Oak Log                            |
+| `512`           | 8        | glass                              |
+| `640`           | 10       | torch (pre-existing `642` = data 2) |
+| `3072`          | 48       | Mossy Cobblestone                  |
+| `3200` / `3216` | 50       | Wooden Door bottom / top           |
+| `3648`          | 57       | SandStone                          |
+| `5440`          | 85       | Snow                               |
+| `6208`          | 97       | Cactus                             |
+| `6720`          | 105      | Stone Bricks                       |
+| `13184`         | 206      | Obsidian                           |
+| `13604`         | 212      | Flower (data 36)                   |
 
-Door mechanics: a door is a two-high pair — bottom `3200+var`, top
-`3216+var` — sent as both cells in one `edit_blocks` frame. Open/close
-toggles bit 2 of `var` (observed `2↔6`, `0↔4`, `5↔1`). The overlay also
+The rest of the id space used by the local palette is decoded from
+`pebble-re/docs/BLOCKS.md` — a bounded reconstruction of build 2026121207,
+**not capture-verified**. The ids the client maps:
+
+| block id | token             | block               | notes                          |
+| -------- | ----------------- | ------------------- | ------------------------------ |
+| 1        | `stone`           | Stone               | captured                       |
+| 6        | `planks`          | Oak Planks          | captured; data 1/2/3 Maple / Redwood / Mangrove Planks |
+| 7        | `log`             | Oak Log             | captured; data 1/2/3 Maple / Redwood / Mangrove Log |
+| 8        | `glass`           | Glass               | captured                       |
+| 9        | `bedrock`         | Bedrock             | placement never captured       |
+| 10       | `torch`           | Torch               | captured                       |
+| 48       | `mossy_cobble`    | Mossy Cobblestone   | captured; data 7 `moss_block`  |
+| 50       | `door`            | Wooden Door         | captured                       |
+| 53       | `water`           | Water               | all data values select water   |
+| 54       | `lava`            | Lava                | all data values select lava    |
+| 55       | `hardened_clay`   | Hardened Clay       |                                |
+| 56       | `clay`            | Clay                |                                |
+| 57       | `sandstone`       | Sandstone           | captured                       |
+| 58       | `gravel`          | Gravel              | data 7 `ash_block`             |
+| 61       | `mud`             | Mud                 |                                |
+| 63       | `iron_ore`        | Iron Ore            |                                |
+| 64       | `gold_ore`        | Gold Ore            |                                |
+| 65       | `copper_ore`      | Copper Ore          |                                |
+| 70       | `coal_ore`        | Coal Ore            |                                |
+| 79       | `leaves`          | Oak Leaves          |                                |
+| 81       | `short_grass`     | Short Grass         |                                |
+| 82       | `maple_leaves`    | Purple Maple Leaves |                                |
+| 85       | `snow_layer`      | Snow                | captured; data 16–22 `snow_block` |
+| 87       | `pine_leaves`     | Pine Needles        |                                |
+| 90       | `redwood_leaves`  | Redwood Leaves      |                                |
+| 96       | `wool`            | Wool                |                                |
+| 97       | `cactus`          | Cactus              | captured                       |
+| 100      | `ice`             | Ice                 |                                |
+| 102      | `snow_block`      | Snow Block          |                                |
+| 105      | `stone_bricks`    | Stone Bricks        | captured                       |
+| 106      | `sandstone_bricks`| Sandstone Bricks    |                                |
+| 107      | `polished_stone`  | Polished Stone      |                                |
+| 108      | `clay_bricks`     | Clay Bricks         |                                |
+| 111–114  | `wool_*`          | Red/Blue/Yellow/Green Wool |                         |
+| 119      | `chalkstone`      | Chalkstone          |                                |
+| 120      | `cinderstone`     | Cinderstone         |                                |
+| 180      | `sulfur`          | Sulfur Block        |                                |
+| 181      | `basalt`          | Basalt              |                                |
+| 185      | `bone_block`      | Bone Block          |                                |
+| 206      | `obsidian`        | Obsidian            | captured                       |
+| 212      | `flower_red`      | Red Flower          | captured data 36; data 32–47 select flower variants |
+
+`BLOCKS.md` has **no diamond ore**, so the local Diamond Ore has no wire id
+and `to_pebble_state` falls back to stone, keeping the edit visible on both
+sides. The data nibble matters only for variant blocks: block 6 data 1–3
+(planks), block 7 data 1–3 (logs), block 48 data 7 (Moss Block), block 58
+data 7 (Ash Block) and block 85 data 16–22 (Snow Block). Everything else uses
+data 0 unless captured otherwise.
+
+Door mechanics: a door is a two-high pair — bottom `3200+data`, top
+`3216+data` — sent as both cells in one `edit_blocks` frame. Open/close
+toggles bit 2 of `data` (observed `2↔6`, `0↔4`, `5↔1`). The overlay also
 holds lone door halves: 185 `3222` cells form an L-line at `y65`,
 `z0`/`x82` and render as a paneled wooden wall in the official client
 (`logs/swappy-20261214_185724.png`).
 
-Blocks that are **not obtainable / nonexistent**: leaves, coal/iron/gold
-ore, gravel, water bucket and lava bucket cannot be picked up in creative
-(official restriction); Bedrock's id is still unknown — an earlier attempt did not
-persist between sessions and no placement frame was captured. Terrain-only
-ids (water, ore, gravel, leaves, lava) have never been seen on the wire at
-all: the wire only carries edited cells, and no capture contains a full
-terrain snapshot.
+The earlier claim that leaves, ores, gravel, water, lava and bedrock had no
+ids is retired: `BLOCKS.md` names all of them, though only the 17 placements
+above are capture-verified. Creative mode's inability to pick some of them up
+is a gameplay restriction, not a missing wire id. Terrain-only ids still
+never appear in a capture for a different reason: the wire only carries
+edited cells, and no capture contains a full terrain snapshot.
 
-Unnamed snapshot indices (decode as stone in our client):
+Snapshot indices the client still decodes as stone (they are named in
+`BLOCKS.md` but are not in the local palette):
 
-- 39: states `2500–2503`, a 24-cell cluster at `y65`, `z187–199`
-- 51: state `3264` (placed at `[96,69,47]` in the pebble-re session capture)
-- 52: state `3328` (placed at `[96,69,47]` in the pebble-re session capture)
-- 61: state `3904` at `[83,67,242]`
-- 237: state `15185` at `[3,83,1]`
+- 39: `wheat_crop`, states `2500–2503`, a 24-cell cluster at `y65`, `z187–199`
+- 51: `portal_stand`, state `3264` (placed at `[96,69,47]` in the pebble-re session capture)
+- 52: `portal_stand_lit`, state `3328` (placed at `[96,69,47]` in the pebble-re session capture)
+- 237: `gravestone`, state `15185` at `[3,83,1]`
 
-The block name table location (`%TEMP%\pebble_strings.txt:92864`, from
-community RE notes) could not be re-verified here: no local copy exists,
-and no capture names the blocks. These indices therefore cannot be named
-offline; they decode as stone in our client until named by a capture.
+Index 61 (state `3904` at `[83,67,242]`) is `mud` in `BLOCKS.md` and now
+decodes to the local Mud block.
 
 ## Coordinate space
 
@@ -264,26 +319,220 @@ offline; they decode as stone in our client until named by a capture.
   `dimension_added` carry seed/terrain/generation knobs but no size field
   (field scan of `logs/*.log` found none).
 - The client converts at its network boundary
-  (`src/network.rs::RealmBounds`): outbound edits/poses wrap x/z into range
+  (`src/network/bounds.rs::RealmBounds`): outbound edits/poses wrap x/z into range
   (a y outside `0..=128` drops the upload rather than misplacing it), and
-  inbound cells/edits map past half the range to negative so a cell cluster
+  inbound cells/edits/poses map past half the range to negative so a cluster
   stays contiguous around the origin. The size comes from `--world-size`
   (default 384 = the observed home value for `qwen`); the y cap stays at the
-  observed 128.
+  observed 128. Inbound poses keep the server's fractional coordinates.
 
 ## Profile synchronisation (`progress` / `save_progress`)
 
-- `get_progress` → `{"type":"progress","index":0,"total":7,"data":"…"}` … pages
-  arrive back-to-back; `data` is **base64 of a gzip stream**.
-- Concatenating pages in `index` order and gunzipping yields one JSON profile
-  (241657 bytes, 26 top-level keys: `location`, `inventory`, `book`, `arts`,
-  `wands`, `health`, `mana`, `home_time`, `chest_live`, …).
+- `get_progress` (no fields) → `{"type":"progress","index":N,"total":T,"data":"…"}`.
+  `data` is **base64 of a slice of one gzip stream**; concatenating the pages in
+  `index` order and gunzipping yields a single JSON profile.
+- Pages are **not** adjacent to the request: in `logs/join.log` the request is
+  frame 11 and the first page frame 90, with keepalive pings in between. The
+  last capture (2026-12-15) had `total: 113`, indices `0..112`, pages of
+  6 340–10 000 base64 chars.
 - gzip header is `1f 8b 08 00` + mtime 0 + `XFL=04` + `OS=ff` (maximum
   compression, unknown OS — flate2/miniz_oxide style).
-- The client uploads the same document as `save_progress` pages (11 pages,
-  384835 bytes inflated, identical key set) and the server answers
-  `{"type":"progress_saved"}`.
+- Measured profiles are far bigger than this file used to claim (241 657 B):
+  the 2026-12-15 download inflated to **6 611 855 bytes / 26 top-level keys**
+  (`arts` 4 703 294 B, `book` 1 908 342 B, `inventory` 2 828 B, …); the copy
+  the official client uploaded in the same session was 6 797 492 bytes with
+  the same 26 keys. Treat the size as account-dependent, not a constant.
+- The official client uploads the whole document back as `save_progress`
+  pages (`index`/`total`/`data`, 126–127 pages, 947 KB gzipped) roughly every
+  12 s while playing, and the server answers `{"type":"progress_saved"}` with
+  no fields. Those pages are a separate stream from `progress` pages.
+- A stale upload is rejected: `logs/block_places.simple.log` holds
+  `{"type":"progress_rejected","reason":"invalid account checkpoint"}`. The
+  client in this repo only ever **reads** `progress` and never sends
+  `save_progress`.
 - Page payloads are ~10 KB base64 → frames stay under the 16384-byte cap.
+
+## Chat
+
+### Client → server: `channel_chat`
+
+The first client chat frame in any capture (2026-12-15, official client via
+`tools/proxy.py`; plain text passes through the proxy, only `/commands` are
+eaten by default):
+
+```json
+{"type":"channel_chat","text":"hello test","global":true,"look":223884289}
+```
+
+- `text` is the message body, sent as one JSON frame (no length prefix).
+- `global: true` in the only captured message; `false` is never observed.
+- `look` is the sender's own avatar id: it equals the `look` the same client
+  sent 17 s earlier in `{"type":"outfit","outfit":{…},"look":223884289}`.
+  The value is **client-chosen, not server-assigned** — the same id appears in
+  its `{"type":"publish_head_look","look":223884289}` frame, and the server's
+  `player_head_look` reply to us simply echoes it back. A client that never
+  picks a look has nothing to send here; whether `0` or an omitted field is
+  accepted is unverified.
+- The community tag catalog lists several client chat tags (`chat`,
+  `channel_chat`, `direct_chat`); the official client uses **`channel_chat`**.
+
+### Server → client: `styled_chat`
+
+Every message (own and foreign) arrives in one shape:
+
+```json
+{"type":"styled_chat",
+ "from":{"id":"292968b4…","name":"88Fruits","realm":{"kind":"home","owner":"292968b4…"}},
+ "text":"Wait true, asking for a friend.",
+ "global":true,
+ "look":690048092}
+```
+
+- Fields are exactly `type`, `from{id,name,realm}`, `text`, `global`, `look`
+  in all 9 captured frames.
+- **The server echoes your own message back** — same `text`, `global` and
+  `look`, with `from` = your player and `from.realm` = the realm you sent it
+  from. Captured latency: send `16:03:03.451` → echo `16:03:03.571` (120 ms).
+  A client that also renders a local copy shows every own line twice.
+- All observed frames are `global:true`; `from.realm` is the realm the message
+  was sent from, not always ours (the hall capture shows home-realm senders).
+- `look` is the sender's avatar id, the same value `outfits` reports for that
+  player.
+
+### Server → client: `chat` (plain form)
+
+A live probe of this client (2026-12-15, same build) received the plain form
+instead of `styled_chat`, including for its own echo:
+
+```json
+{"type":"chat",
+ "from":{"id":"eed1cd23…","name":"qwen","realm":{"kind":"hall"}},
+ "text":"pebble probe 1797323175"}
+```
+
+- Fields are only `type`, `from{id,name,realm}` and `text` — no `global`,
+  `look` or `style`.
+- The server appears to choose this form for clients that have not requested
+  head looks / name styles; accept both shapes. Treat a missing `global` as
+  `true` and a missing `look` as `0`.
+- This was observed live while joining the hall and sending poses; the capture's
+  official client always received `styled_chat`, so every recorded frame still
+  uses that form.
+
+### Delivery scope (what a session actually receives)
+
+Receive is **not** broken: the same client that "saw no chat" in its home world
+received 7 of 7 messages sent by a player standing in the hall (2026-12-15
+live probe). What varies is *who the server delivers to*:
+
+| recipient realm | sender realm | delivered? | evidence |
+| --------------- | ------------ | ---------- | -------- |
+| hall            | hall         | yes        | 7/7 live messages (`hayattgd` in hall) |
+| hall            | home         | yes        | `MillieMoo`, `ABuREmdet_orange6`, `roady` in `packets.log` |
+| home            | home         | yes        | `Im_Trying` → `qwen`'s home in `logs/join.log` (16:04:50) |
+| home            | hall         | **no**     | 5 live windows, ~25 min total, 11–23 roster entries, zero frames |
+
+So a hall session hears everything, while a home session did not hear hall
+senders in any probe. The upstream `docs/CHAT_RESEARCH.md` also states that one
+connection cannot establish the recipient set, so the exact rule (realm-local
+plus hall, sender-location vs `from.realm`, or a per-session subscription) is
+**not established**. Do not "fix" receiving by fabricating fields: every
+client-controllable trigger was ruled out live — `client_info` before/after
+`join`, `get_player_heads`, `publish_head_look`, `outfit`, `look` in
+`channel_chat`, `watch_realms` of the hall, and a replay of all 62 captured
+C→S frames. The `chat` vs `styled_chat` split is server-side per session (the
+official client's 1207 send latch is `app+0x6215`, see
+`docs/CHAT_RESEARCH.md`), not something a recipient can request.
+
+Practical consequence for this client: it renders every `chat`/`styled_chat`
+frame it is sent and never echoes locally. To watch the public conversation,
+join the hall (`--online --hall`) instead of the home world; a home session
+only sees what is said into that home world.
+
+### `joined` in the hall
+
+The hall's `joined` has no `terrain` field and a `null` seed:
+
+```json
+{"type":"joined","editable":false,"realm":{"kind":"hall"},"revision":1351,"seed":null}
+```
+
+A codec that requires `terrain` drops the frame and the session looks dead;
+treat it as optional (`0` when absent). `editable:false` means `edit_blocks`
+for the hall realm is pointless (the server answers
+`Join that world before asking for its chests.` style errors for unrelated
+queries too). Whether hall coordinates use the same wrap size as a home realm
+is unverified — no packet carries bounds, so `--world-size` remains the only
+control.
+
+### `name_styles`
+
+```json
+{"type":"name_styles","players":[{"id":"dc35bad8…","style":"gold"}]}
+```
+
+Sent once right after `welcome`; `players` is `[]` when nobody has a style.
+`style` is a colour name (`gold` observed).
+
+No other chat type appears in any capture (no `chat`, `chat_styled`, S→C
+`channel_chat`, `direct_chat` or `confirmation`).
+
+## Inventory (inside the profile)
+
+There is no inventory message: item stacks live in the `progress` profile
+under `inventory` (2 828 bytes of the ~6.6 MB document). Read it with
+`get_progress`; never upload `save_progress` (see above).
+
+Schema measured on account `qwen` (2026-12-15). The profile has 26 top-level
+keys; `inventory` holds 19:
+
+```
+armor backpack bottles campfire_pork cape cart chests coins containers
+lantern main next_id pouch production quiver ring sel shield wallet
+```
+
+`pebble-re/docs/ITEMS.md` §1.4 recovers the `Inventory` struct as 18 fields and
+names 16 of them; the capture has all 16 plus `campfire_pork`, `chests` and
+`next_id`, so build `2026121207` carries one more field than the `…03` docs
+describe.
+
+| field        | value                                                     |
+| ------------ | --------------------------------------------------------- |
+| `main`       | 36 slots, `{id,n,data}` (+ optional `mat`, `trim`)         |
+| `sel`        | `5` (hotbar index; see open questions)                     |
+| `containers` | `{"2": […50 slots…]}`                                      |
+| `chests`     | `[]` — chest *contents* come from `get_chests`/`open_chest` |
+| `coins`      | `0`, `next_id` `6`                                         |
+| empty slot   | `{"id":0,"n":0,"data":0}`                                  |
+
+Item ids seen: `9, 51, 52, 286, 287, 321, 322, 341, 346, 347, 553, 569`
+across 48 non-empty stacks; counts `n` go up to 61, and id `347` fills 34
+slots.
+
+Slot shape and field order follow `SavedStack` from
+`pebble-re/docs/ITEMS.md` §1: `id`, `n`, `data`, `trim`, `mat`,
+`surface_style`, `origin`, `cosmetic`, with absent optional fields omitted —
+which is exactly what the profile shows (`main[3]` is
+`{"data":21,"id":322,"n":1,"mat":28}`, no `trim`/`origin`).
+
+Cross-checks from the same session (they pin down slot order, not the values):
+
+- `inventory.armor` is a 4-element array in the same order as `outfit.armor`
+  (`ITEMS.md` §3.3: head/chest/legs/feet), and both index 0 held the same id
+  `558`. Their contents differ because `progress` is a saved snapshot while
+  `outfit` is live (`outfit.armor` had feet id `307` where the snapshot still
+  had an empty slot).
+- `outfits[].held.id` is the stack a player is holding (ids `355`, `569`,
+  `276`, `2`). The server never sends your own outfit, so `held` cannot be
+  cross-checked against `main[sel]` here — `sel` as the hotbar index remains
+  the one inference.
+
+`ITEMS.md` §2.2 is explicit that **blocks and items are separate registries**
+(block name table vs item name table), which is counter-evidence to the early
+`id == state >> 6` guess — ids `51`/`52` appearing in both spaces is most
+likely coincidence. There is no offline numeric id→name table in this repo
+(`ITEMS.md` §4’s table lives in the Windows string dump), so the client must
+show raw ids.
 
 ## Movement, presence, keepalive
 
@@ -299,27 +548,33 @@ offline; they decode as stone in our client until named by a capture.
 **not always exactly**: 69/73 pongs carried `ping.nonce + 1`, 4 carried it
 unchanged. Treat `pong` as an ACK; the exact rule is an open question.
 
-## Message inventory (76 types observed)
+## Message inventory (89 types observed)
 
-Client → server (36): `client_info clock edit_blocks find_bottle get_auction
-get_bed_claims get_block_snapshot get_chests get_furnaces get_ground_items
-get_hung_pictures get_paintings get_player_head_look get_player_heads
-get_progress get_realm_props get_shared_books get_signs get_vehicles hello join
-leaving list_realms living_mobs lookup_dimensions milestone outfit ping
-portal_lead portal_opened pose_motion publish_head_look save_progress shop_ask
-vitals wearing`
+Client → server (42): `channel_chat client_info clock close_chest edit_blocks
+find_bottle get_auction get_bed_claims get_block_snapshot get_chests
+get_furnaces get_ground_items get_hung_pictures get_paintings
+get_player_head_look get_player_heads get_progress get_realm_props
+get_shared_books get_signs get_vehicles hello join leaderboard leaving
+list_realms living_mobs lookup_dimensions milestone open_chest outfit
+peek_realm ping portal_lead portal_opened pose_motion publish_head_look
+save_progress shop_ask vitals watch_realms wearing`
 
-Server → client (40): `auction_board bed_claim block_snapshot_cells
-blocks_changed chests clock dimension_added dimension_directory dimension_entries
-dungeon friends friends_page furnaces grave_owned ground_items hung_pictures
-joined mob_roles name_styles operator outfits painting_shared player_head_look
-player_heads pong poses poses_moving progress progress_saved realm_props realms
+Server → client (50): `auction_board bed_claims block_snapshot_cells
+blocks_changed chat chest_committed chest_opened chests chests_changed clock
+dimension_added dimension_directory dimension_entries dungeon friends
+friends_page furnaces game_mode grave_owned ground_items hung_pictures
+join_leave joined leaderboard mob_roles name_styles operator outfits
+painting_shared player_head_look player_heads pong poses poses_moving
+preview_clock progress progress_saved realm_peek realm_props realms
 recent_paintings roster shared_book shop_state signs styled_chat vehicles
-wearing welcome`
+watched_poses wearing welcome`
+
+`operator` and `game_mode` (S→C) come from `tools/proxy.py`'s forced-mode
+injection, not from the real server, so treat them as tooling artefacts.
 
 Run `python3 tools/schema_report.py logs/*.log` for the full field schema of
 every type, including ones not listed above. Types seen by the community but not
-by this capture (`chat`, `mob_*` combat, `voice*`, `error` variants, page
+by this capture (`mob_*` combat, `voice*`, `error` variants, page
 variants like `block_snapshot_page`) remain undocumented here.
 
 ## Notable small messages
@@ -350,6 +605,7 @@ variants like `block_snapshot_page`) remain undocumented here.
 | ------------------------------ | -------------------------------------- | -------------------------------------------- |
 | `cells` payload                | 6-varint LEB128 stream (`WORLD.md` §5) | fixed 7-byte records (see above)             |
 | styled chat type               | `chat_styled` (`PROTOCOL.md` catalog)  | `styled_chat`                                |
+| client chat tag                | `chat` (catalog also lists `channel_chat`) | `channel_chat` with `text`/`global`/`look` |
 | name style type                | `chat_name_styles`                     | `name_styles`                                |
 | `friends` / `roster` direction | listed as client messages              | both observed **server → client**            |
 | `living_mobs` field            | `live`                                 | `lives` (array of `{id,kind,kit,p,dungeon}`) |
@@ -370,3 +626,11 @@ variants like `block_snapshot_page`) remain undocumented here.
 - Snapshot paging: `complete:false` and `block_snapshot_page` never observed.
 - Whether `invite` can be self-issued or must come from `/api/game-login`.
 - Voice payloads and their codec (`voice`, `voice_listen`).
+- Chat: is `channel_chat.look` required (does the server accept it omitted or
+  `0`)? What does `global:false` do? Is there a length limit on `text`?
+  Recipient selection is also open: whether a home session ever receives a
+  hall sender needs two simultaneous official clients (see "Delivery scope").
+- Inventory: `sel` as hotbar index is inferred from one profile (`5`); confirm
+  by switching slots in the official client and diffing `sel` between two
+  `save_progress` uploads. The numeric item-id → name/blocks mapping still has
+  no offline source.

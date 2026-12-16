@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 HDR = re.compile(r"^\[(?P<ts>[^\]]+)\] (?P<dir>CLIENT -> SERVER|SERVER -> CLIENT) \((?P<len>\d+) bytes\)$")
-HEX = re.compile(r"^([0-9A-F]{8})  ((?:[0-9A-F]{2} ?){1,16})\s{2}(.*)$")
+HEX = re.compile(r"^([0-9A-F]{8})  ((?:[0-9A-F]{2} ?){1,16})\s+(.*)$")
 
 
 def parse_file(path):
