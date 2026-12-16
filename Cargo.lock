@@ -4477,6 +4477,7 @@ dependencies = [
  "anyhow",
  "bevy",
  "bevy_voxel_world",
+ "flate2",
  "noise",
  "rustls",
  "serde",

@@ -107,9 +107,21 @@ impl Terrain {
         }
 
         if height <= SEA_LEVEL + 2 && depth <= 3 {
+            if depth > 0 {
+                // Mixed shore sediment under the top layer.
+                match hash3(x, y, z, self.seed ^ 0x6D55_3B1F) % 13 {
+                    0..=1 => return blocks::GRAVEL,
+                    2 => return blocks::CLAY,
+                    3 => return blocks::MUD,
+                    _ => {}
+                }
+            }
             return blocks::SAND;
         }
-        if height >= 88 && depth <= 2 {
+        if height >= 79 && depth <= 2 {
+            return blocks::SNOW_BLOCK;
+        }
+        if height >= 74 && depth <= 2 {
             return blocks::SNOW;
         }
         if depth <= 3 {
@@ -137,8 +149,17 @@ impl Terrain {
 
     fn surface_block(self, height: i32, x: i32, z: i32) -> BlockId {
         if height <= SEA_LEVEL + 1 {
-            blocks::SAND
-        } else if height >= 86 {
+            return match hash3(x, 0, z, self.seed ^ 0x6D55_3B1F) % 16 {
+                0..=1 => blocks::GRAVEL,
+                2 => blocks::CLAY,
+                3 => blocks::MUD,
+                _ => blocks::SAND,
+            };
+        }
+        if height >= 79 {
+            // Packed snow blocks on the summit, snow layers just below.
+            blocks::SNOW_BLOCK
+        } else if height >= 74 {
             blocks::SNOW
         } else if hash3(x, 0, z, self.seed ^ 0xA53C_9E17) % 37 == 0 {
             blocks::MOSSY_STONE
@@ -148,7 +169,7 @@ impl Terrain {
     }
 
     fn surface_plant(self, x: i32, z: i32, height: i32) -> BlockId {
-        if height <= SEA_LEVEL + 1 || height >= 84 {
+        if height <= SEA_LEVEL + 1 || height >= 72 {
             return blocks::AIR;
         }
         // Do not put plants on a cave roof or a stone peak.
@@ -184,7 +205,7 @@ impl Terrain {
         for radius in 0..64 {
             for (x, z) in ring(radius) {
                 let height = self.height(x, z);
-                if height > SEA_LEVEL + 2 && height < 86 {
+                if height > SEA_LEVEL + 2 && height < 72 {
                     return bevy::math::Vec3::new(
                         x as f32 + 0.5,
                         height as f32 + 2.0,
@@ -264,6 +285,32 @@ mod tests {
             differences > 100,
             "seeds produced only {differences} different columns"
         );
+    }
+
+    #[test]
+    fn new_palette_blocks_appear_in_the_world() {
+        let terrain = Terrain::new(0);
+        let mut shoreline = 0;
+        let mut peaks = 0;
+        let mut max_height = 0;
+        for x in -256..=256 {
+            for z in -256..=256 {
+                let height = terrain.height(x, z);
+                max_height = max_height.max(height);
+                let surface = terrain.voxel(x, height, z);
+                if matches!(surface, blocks::GRAVEL | blocks::CLAY | blocks::MUD) {
+                    shoreline += 1;
+                }
+                if surface == blocks::SNOW_BLOCK {
+                    peaks += 1;
+                }
+            }
+        }
+        assert!(
+            shoreline > 20,
+            "only {shoreline} mixed-sediment shore blocks"
+        );
+        assert!(peaks > 0, "no packed-snow peaks (max height {max_height})");
     }
 
     #[test]
