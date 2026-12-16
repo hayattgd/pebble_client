@@ -3,6 +3,8 @@
 
 The texture is a vertical strip of 16x16 RGBA tiles. `bevy_voxel_world`
 reinterprets it as a 2D texture array whose layers are the block tiles.
+`assets/block_icons.png` is an identical copy kept as a plain 2D image: the UI
+samples it through a texture atlas, and cannot use the array texture.
 
 Run from the repository root:
 
@@ -17,7 +19,9 @@ import zlib
 from pathlib import Path
 
 TILE = 16
-OUT = Path(__file__).resolve().parent.parent / "assets" / "voxel_texture.png"
+ASSETS = Path(__file__).resolve().parent.parent / "assets"
+OUT = ASSETS / "voxel_texture.png"
+ICONS = ASSETS / "block_icons.png"
 
 
 def h(*values: int) -> int:
@@ -138,7 +142,7 @@ def bricks() -> list[tuple[int, int, int, int]]:
             row = y // 4
             offset = 4 if row % 2 else 0
             mortar = y % 4 == 0 or (x + offset) % 8 == 0
-            c = (146, 146, 146) if mortar else (156, 78, 62)
+            c = (146, 146, 146) if mortar else (72, 72, 72)
             px.append(rgba(vary(c, 8, 26, x, y)))
     return px
 
@@ -199,6 +203,119 @@ def cactus() -> list[tuple[int, int, int, int]]:
     return px
 
 
+def shade(color: tuple[int, int, int], factor: float) -> tuple[int, int, int]:
+    return tuple(max(0, min(255, int(c * factor))) for c in color)  # type: ignore[return-value]
+
+def planks(color: tuple[int, int, int], seed: int) -> list[tuple[int, int, int, int]]:
+    px = []
+    for y in range(TILE):
+        for x in range(TILE):
+            row = y // 4
+            seam = y % 4 == 3 or (x + row * 5) % 8 == 0
+            c = shade(color, 0.82) if seam else color
+            px.append(rgba(vary(c, 7, seed, x, y)))
+    return px
+
+def log_side_of(color: tuple[int, int, int], seed: int) -> list[tuple[int, int, int, int]]:
+    px = []
+    for y in range(TILE):
+        for x in range(TILE):
+            streak = h(x // 2, seed, 3) % 5
+            c = color
+            if streak == 0:
+                c = shade(color, 0.8)
+            elif streak == 1:
+                c = shade(color, 1.12)
+            px.append(rgba(vary(c, 6, seed + 1, x, y)))
+    return px
+
+def log_top_of(color: tuple[int, int, int], seed: int) -> list[tuple[int, int, int, int]]:
+    px = []
+    for y in range(TILE):
+        for x in range(TILE):
+            d = max(abs(x - 7.5), abs(y - 7.5))
+            c = shade(color, 0.82) if int(d) % 3 == 0 else color
+            px.append(rgba(vary(c, 6, seed, x, y)))
+    return px
+
+def brick_tile(mortar: tuple[int, int, int], brick: tuple[int, int, int], seed: int) -> list[tuple[int, int, int, int]]:
+    px = []
+    for y in range(TILE):
+        for x in range(TILE):
+            row = y // 4
+            offset = 4 if row % 2 else 0
+            c = mortar if (y % 4 == 0 or (x + offset) % 8 == 0) else brick
+            px.append(rgba(vary(c, 7, seed, x, y)))
+    return px
+
+def polished(color: tuple[int, int, int], seed: int) -> list[tuple[int, int, int, int]]:
+    px = []
+    for y in range(TILE):
+        for x in range(TILE):
+            c = shade(color, 0.94) if y % 5 == 0 else color
+            px.append(rgba(vary(c, 3, seed, x, y)))
+    return px
+
+def ice_tile(seed: int) -> list[tuple[int, int, int, int]]:
+    px = []
+    for y in range(TILE):
+        for x in range(TILE):
+            c = (176, 218, 238)
+            if h(x, y, seed) % 37 == 0:
+                c = (226, 244, 252)
+            elif (x + y) % 9 == 0:
+                c = shade(c, 1.05)
+            px.append(rgba(vary(c, 4, seed + 1, x, y), 200))
+    return px
+
+def door_tile() -> list[tuple[int, int, int, int]]:
+    wood = (150, 112, 70)
+    px = []
+    for y in range(TILE):
+        for x in range(TILE):
+            c = wood
+            if x in (0, TILE - 1, 7, 8):
+                c = shade(wood, 0.8)
+            elif y in (2, 3, 12, 13):
+                c = shade(wood, 0.86)
+            if x in (11, 12) and y in (7, 8):
+                c = (220, 190, 90)
+            px.append(rgba(vary(c, 5, 70, x, y)))
+    return px
+
+def tinted_leaves(color: tuple[int, int, int], seed: int) -> list[tuple[int, int, int, int]]:
+    px = []
+    for y in range(TILE):
+        for x in range(TILE):
+            if h(x, y, seed) % 100 < 30:
+                px.append((0, 0, 0, 0))
+                continue
+            c = color
+            if h(x, y, seed + 1) % 5 == 0:
+                c = shade(color, 0.78)
+            px.append(rgba(vary(c, 14, seed + 2, x, y)))
+    return px
+
+def cloth(color: tuple[int, int, int], seed: int) -> list[tuple[int, int, int, int]]:
+    px = []
+    for y in range(TILE):
+        for x in range(TILE):
+            c = shade(color, 0.94) if (x + y) % 2 else color
+            px.append(rgba(vary(c, 5, seed, x, y)))
+    return px
+
+def mossy_tile(color: tuple[int, int, int], seed: int) -> list[tuple[int, int, int, int]]:
+    px = []
+    for y in range(TILE):
+        for x in range(TILE):
+            c = color
+            if h(x, y, seed) % 9 == 0:
+                c = shade(color, 0.75)
+            elif h(x, y, seed + 1) % 11 == 0:
+                c = shade(color, 1.15)
+            px.append(rgba(vary(c, 10, seed + 2, x, y)))
+    return px
+
 def make_tiles() -> list[list[tuple[int, int, int, int]]]:
     tiles: list[list[tuple[int, int, int, int]]] = []
     # 0: air / unused
@@ -231,6 +348,39 @@ def make_tiles() -> list[list[tuple[int, int, int, int]]]:
     tiles.append(plant("torch"))  # torch
     tiles.append(noise_tile((98, 118, 88), 16, 27))  # mossy stone
     tiles.append(cactus())  # cactus
+    tiles.append(door_tile())  # 29 door
+    tiles.append(ore((196, 118, 72)))  # 30 copper ore
+    tiles.append(noise_tile((158, 164, 178), 8, 31))  # 31 clay
+    tiles.append(noise_tile((162, 94, 70), 9, 32))  # 32 hardened clay
+    tiles.append(noise_tile((82, 66, 50), 12, 33))  # 33 mud
+    tiles.append(ice_tile(34))  # 34 ice
+    tiles.append(polished((144, 144, 150), 35))  # 35 polished stone
+    tiles.append(brick_tile((176, 140, 120), (162, 96, 78), 36))  # 36 clay bricks
+    tiles.append(brick_tile((236, 220, 174), (212, 196, 152), 37))  # 37 sandstone bricks
+    tiles.append(planks((200, 144, 84), 38))  # 38 maple planks
+    tiles.append(planks((156, 92, 70), 39))  # 39 redwood planks
+    tiles.append(planks((150, 108, 78), 40))  # 40 mangrove planks
+    tiles.append(log_side_of((176, 124, 82), 41))  # 41 maple log side
+    tiles.append(log_top_of((190, 146, 96), 42))  # 42 maple log top
+    tiles.append(log_side_of((124, 72, 56), 43))  # 43 redwood log side
+    tiles.append(log_top_of((150, 94, 70), 44))  # 44 redwood log top
+    tiles.append(log_side_of((140, 96, 70), 45))  # 45 mangrove log side
+    tiles.append(log_top_of((162, 116, 86), 46))  # 46 mangrove log top
+    tiles.append(tinted_leaves((196, 132, 72), 47))  # 47 maple leaves
+    tiles.append(tinted_leaves((62, 110, 68), 48))  # 48 pine leaves
+    tiles.append(tinted_leaves((100, 62, 52), 49))  # 49 redwood leaves
+    tiles.append(cloth((232, 232, 232), 50))  # 50 wool
+    tiles.append(cloth((178, 60, 60), 51))  # 51 red wool
+    tiles.append(cloth((62, 78, 170), 52))  # 52 blue wool
+    tiles.append(cloth((218, 192, 66), 53))  # 53 yellow wool
+    tiles.append(cloth((76, 142, 66), 54))  # 54 green wool
+    tiles.append(noise_tile((104, 104, 110), 10, 55))  # 55 basalt
+    tiles.append(noise_tile((224, 220, 208), 6, 56))  # 56 chalkstone
+    tiles.append(noise_tile((96, 74, 68), 10, 57))  # 57 cinderstone
+    tiles.append(noise_tile((228, 224, 202), 5, 58))  # 58 bone block
+    tiles.append(noise_tile((216, 202, 86), 8, 59))  # 59 sulfur
+    tiles.append(mossy_tile((92, 130, 70), 60))  # 60 moss block
+    tiles.append(noise_tile((124, 122, 118), 12, 61))  # 61 ash block
     return tiles
 
 
@@ -260,7 +410,10 @@ def main() -> None:
             row = tile[y * TILE : (y + 1) * TILE]
             rows.append(bytes(channel for px in row for channel in px))
     write_png(OUT, TILE, TILE * len(tiles), rows)
-    print(f"wrote {OUT} ({TILE}x{TILE * len(tiles)}, {len(tiles)} layers)")
+    write_png(ICONS, TILE, TILE * len(tiles), rows)
+    print(
+        f"wrote {OUT} and {ICONS} ({TILE}x{TILE * len(tiles)}, {len(tiles)} layers)"
+    )
 
 
 if __name__ == "__main__":
