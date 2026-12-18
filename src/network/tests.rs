@@ -5,7 +5,9 @@ use serde_json::json;
 
 use crate::inventory::Inventory;
 
-use super::wire::{CHAT_LOOK, ProgressBuffer, chat_packet, edit_packet, translate};
+use super::wire::{
+    CHAT_LOOK, ProgressBuffer, ProgressOutcome, chat_packet, edit_packet, pose_packet, translate,
+};
 use super::*;
 
 /// Square home-realm bounds used by the translation tests.
@@ -38,7 +40,13 @@ fn translates_joined_packet() {
             terrain,
             revision,
             editable,
-        }) => assert_eq!((terrain, revision, editable), (9, 42, true)),
+            realm,
+            realm_key,
+        }) => {
+            assert_eq!((terrain, revision, editable), (9, 42, true));
+            assert_eq!(realm.as_deref(), Some("home"));
+            assert_eq!(realm_key.as_deref(), Some("abc"));
+        }
         other => panic!("unexpected event: {other:?}"),
     }
 }
@@ -59,7 +67,13 @@ fn translates_hall_joined_packet() {
             terrain,
             revision,
             editable,
-        }) => assert_eq!((terrain, revision, editable), (0, 1351, false)),
+            realm,
+            realm_key,
+        }) => {
+            assert_eq!((terrain, revision, editable), (0, 1351, false));
+            assert_eq!(realm.as_deref(), Some("hall"));
+            assert_eq!(realm_key, None);
+        }
         other => panic!("unexpected event: {other:?}"),
     }
 }
@@ -145,6 +159,26 @@ fn chat_packet_matches_capture() {
         chat_packet("hi", CHAT_LOOK),
         json!({"type": "channel_chat", "text": "hi", "global": true, "look": 0})
     );
+    // Slash commands travel on the same documented `channel_chat` channel.
+    assert_eq!(
+        chat_packet("/commands", CHAT_LOOK),
+        json!({"type": "channel_chat", "text": "/commands", "global": true, "look": 0})
+    );
+}
+
+#[test]
+fn pose_packet_carries_the_packed_motion() {
+    // Shape captured in logs/join.log: position/yaw/motion, no realm.
+    let packet = pose_packet([62.5, 66.0, 158.5], 1.25, 0x0000_0000_1122_0000);
+    assert_eq!(
+        packet,
+        json!({
+            "type": "pose_motion",
+            "position": [62.5, 66.0, 158.5],
+            "yaw": 1.25,
+            "motion": 0x0000_0000_1122_0000u64,
+        })
+    );
 }
 
 #[test]
@@ -173,11 +207,13 @@ fn translates_poses_into_local_coordinates() {
                 id: "abc".to_owned(),
                 position: [-0.5, 65.0, 0.5],
                 yaw: 1.25,
+                motion: None,
             },
             PlayerPose {
                 id: "def".to_owned(),
                 position: [42.5, 65.0, 158.5],
                 yaw: -0.5,
+                motion: None,
             },
         ]))
     );
@@ -194,6 +230,7 @@ fn translates_poses_into_local_coordinates() {
             assert_eq!(poses.len(), 1);
             assert_eq!(poses[0].id, "abc");
             assert!((poses[0].position[0] - 42.33113).abs() < 1e-4);
+            assert_eq!(poses[0].motion, Some(6650690785268793345u64));
         }
         other => panic!("unexpected event: {other:?}"),
     }
@@ -222,7 +259,9 @@ fn translates_styled_chat_echo() {
             from_name: "qwen".to_owned(),
             text: "hello test".to_owned(),
             global: true,
+            friends: false,
             look: 223884289,
+            realm: Some("hall".to_owned()),
         }))
     );
 }
@@ -244,8 +283,81 @@ fn translates_plain_chat_packet() {
             from_name: "qwen".to_owned(),
             text: "pebble probe".to_owned(),
             global: true,
+            friends: false,
             look: 0,
+            realm: Some("hall".to_owned()),
         }))
+    );
+}
+
+#[test]
+fn translates_other_chat_shapes() {
+    // `supporter_chat` is the styled variant the reference client accepts.
+    let supporter = json!({
+        "type": "supporter_chat",
+        "from": {"id": "a1", "name": "goldy", "realm": {"kind": "home"}},
+        "text": "hi",
+        "global": true,
+        "look": 5
+    });
+    assert_eq!(
+        translate(&supporter, TEST_BOUNDS),
+        Some(NetEvent::Chat(ChatMessage {
+            from_id: "a1".to_owned(),
+            from_name: "goldy".to_owned(),
+            text: "hi".to_owned(),
+            global: true,
+            friends: false,
+            look: 5,
+            realm: Some("home".to_owned()),
+        }))
+    );
+
+    // A server → client `channel_chat` with the friends flag.
+    let friends = json!({
+        "type": "channel_chat",
+        "from": {"id": "b2", "name": "pal", "realm": {"kind": "hall"}},
+        "text": "psst",
+        "global": false,
+        "friends": true
+    });
+    assert_eq!(
+        translate(&friends, TEST_BOUNDS),
+        Some(NetEvent::Chat(ChatMessage {
+            from_id: "b2".to_owned(),
+            from_name: "pal".to_owned(),
+            text: "psst".to_owned(),
+            global: false,
+            friends: true,
+            look: 0,
+            realm: Some("hall".to_owned()),
+        }))
+    );
+}
+
+#[test]
+fn translates_senderless_notices() {
+    // Server announcements have no `from`; the old code dropped them.
+    let notice = json!({"type": "styled_chat", "text": "server restarting soon"});
+    assert_eq!(
+        translate(&notice, TEST_BOUNDS),
+        Some(NetEvent::Notice("server restarting soon".to_owned()))
+    );
+
+    let join = json!({"type": "join_leave", "name": "Mexy", "joined": true});
+    assert_eq!(
+        translate(&join, TEST_BOUNDS),
+        Some(NetEvent::Notice("Mexy joined the server".to_owned()))
+    );
+    let leave = json!({"type": "join_leave", "name": "Mexy", "joined": false});
+    assert_eq!(
+        translate(&leave, TEST_BOUNDS),
+        Some(NetEvent::Notice("Mexy left the server".to_owned()))
+    );
+    let death = json!({"type": "death_notice", "text": "ghost bopped you"});
+    assert_eq!(
+        translate(&death, TEST_BOUNDS),
+        Some(NetEvent::Notice("death: ghost bopped you".to_owned()))
     );
 }
 
@@ -328,10 +440,16 @@ fn assembles_progress_pages_into_inventory() {
         });
         let decoded = buffer.push(&packet);
         if index > 0 {
-            assert!(decoded.is_none(), "completed before page 0 arrived");
+            assert!(
+                matches!(decoded, ProgressOutcome::Pending),
+                "completed before page 0 arrived"
+            );
             continue;
         }
-        let profile = decoded.expect("last page completes").expect("valid gzip");
+        let ProgressOutcome::Complete(profile) = decoded else {
+            panic!("last page did not complete");
+        };
+        let profile = profile.expect("valid gzip");
         let inventory = Inventory::from_profile(&profile).expect("profile has inventory");
         assert_eq!(inventory.selected, 2);
         assert_eq!(inventory.coins, 5);
@@ -339,6 +457,44 @@ fn assembles_progress_pages_into_inventory() {
         assert_eq!(inventory.item_count(), 1);
         assert_eq!(inventory.main[0].label(), "#347 x34");
     }
+}
+
+#[test]
+fn treats_empty_progress_sentinel_as_new_account() {
+    let mut buffer = ProgressBuffer::default();
+    // A stale partial page from an earlier request must not leak into the
+    // next profile: the sentinel clears it.
+    assert!(matches!(
+        buffer.push(&json!({
+            "type": "progress",
+            "index": 1,
+            "total": 2,
+            "data": ""
+        })),
+        ProgressOutcome::Pending
+    ));
+    assert!(matches!(
+        buffer.push(&json!({
+            "type": "progress",
+            "index": 0,
+            "total": 0,
+            "data": ""
+        })),
+        ProgressOutcome::Empty
+    ));
+
+    // A later real profile still decodes normally after the sentinel.
+    let gzip = gzip_profile(&json!({"inventory": {"main": [], "sel": 0}}));
+    let outcome = buffer.push(&json!({
+        "type": "progress",
+        "index": 0,
+        "total": 1,
+        "data": base64_encode(&gzip)
+    }));
+    let ProgressOutcome::Complete(Ok(profile)) = outcome else {
+        panic!("real profile after sentinel did not decode");
+    };
+    assert!(Inventory::from_profile(&profile).is_some());
 }
 
 #[test]
@@ -350,7 +506,9 @@ fn rejects_corrupt_progress_payload() {
         "total": 1,
         "data": base64_encode(b"not gzip at all")
     });
-    let decoded = buffer.push(&packet).expect("single page completes");
+    let ProgressOutcome::Complete(decoded) = buffer.push(&packet) else {
+        panic!("single page did not complete");
+    };
     assert!(decoded.is_err());
 }
 
@@ -470,8 +628,9 @@ fn session_connects_joins_and_streams_snapshot() -> anyhow::Result<()> {
     let mut pending = Vec::new();
     let mut joined = false;
     let mut snapshot = false;
+    let mut inventory = false;
 
-    while !(joined && snapshot) {
+    while !(joined && snapshot && inventory) {
         pending.clear();
         handle.drain(&mut pending);
         for event in &pending {
@@ -486,6 +645,7 @@ fn session_connects_joins_and_streams_snapshot() -> anyhow::Result<()> {
                     handle.send(NetCommand::Pose {
                         position: [0.5, 70.0, 0.5],
                         yaw: 0.0,
+                        motion: 0,
                     });
                 }
                 NetEvent::Snapshot {
@@ -497,19 +657,34 @@ fn session_connects_joins_and_streams_snapshot() -> anyhow::Result<()> {
                     println!("snapshot revision {revision} -> {} cells", cells.len());
                     assert!(*complete, "paged snapshots are not handled");
                 }
+                NetEvent::Inventory(inv) => {
+                    inventory = true;
+                    println!(
+                        "inventory: {} stacks, {} main slots, selected {}",
+                        inv.item_count(),
+                        inv.main.len(),
+                        inv.selected + 1
+                    );
+                }
+                NetEvent::InventoryEmpty => {
+                    inventory = true;
+                    println!("inventory: empty progress sentinel (new account)");
+                }
                 NetEvent::Error(message) => anyhow::bail!("server error: {message}"),
                 NetEvent::Disconnected(message) => anyhow::bail!("disconnected: {message}"),
                 NetEvent::BlocksChanged { revision, .. } => {
                     println!("unexpected live edit at revision {revision}");
                 }
                 NetEvent::Chat(..)
+                | NetEvent::Notice(..)
                 | NetEvent::Poses(..)
                 | NetEvent::NameStyles(..)
-                | NetEvent::Inventory(..) => {}
+                | NetEvent::RealmDirectory(..)
+                | NetEvent::Roster(..) => {}
             }
         }
         if Instant::now() >= deadline {
-            anyhow::bail!("timed out: joined={joined} snapshot={snapshot}");
+            anyhow::bail!("timed out: joined={joined} snapshot={snapshot} inventory={inventory}");
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -538,6 +713,7 @@ fn session_can_join_the_hall() -> anyhow::Result<()> {
                     terrain,
                     revision,
                     editable,
+                    ..
                 } => {
                     println!(
                         "joined hall (terrain {terrain}, revision {revision}, \
@@ -557,4 +733,54 @@ fn session_can_join_the_hall() -> anyhow::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// Live check that the chat receive path works: join the hall, send one
+/// global `channel_chat`, and wait for the server's `styled_chat` echo. Also
+/// prints any foreign chat that arrives meanwhile.
+#[test]
+#[ignore = "Requires an internet connection and the official Pebble server"]
+fn session_receives_global_chat_in_the_hall() -> anyhow::Result<()> {
+    let token = load_token()?;
+    let (_info, handle) = connect("qwen", &token, RealmBounds::square(384), JoinRealm::Hall)?;
+    let probe = "pebble_client live chat check";
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let mut sent = false;
+    let mut pending = Vec::new();
+    while Instant::now() < deadline {
+        pending.clear();
+        handle.drain(&mut pending);
+        for event in &pending {
+            match event {
+                NetEvent::Joined { .. } if !sent => {
+                    println!("joined hall; sending channel_chat probe");
+                    handle.send(NetCommand::Chat {
+                        text: probe.to_owned(),
+                    });
+                    sent = true;
+                }
+                NetEvent::Chat(message) => {
+                    println!(
+                        "chat from={} realm={:?} global={} friends={} text={:?}",
+                        message.from_name,
+                        message.realm,
+                        message.global,
+                        message.friends,
+                        message.text
+                    );
+                    if message.text == probe && message.from_name == "qwen" {
+                        println!("received own global chat echo");
+                        handle.send(NetCommand::Leave);
+                        return Ok(());
+                    }
+                }
+                NetEvent::Notice(text) => println!("notice: {text}"),
+                NetEvent::Error(message) => println!("server error: {message}"),
+                NetEvent::Disconnected(message) => anyhow::bail!("disconnected: {message}"),
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    anyhow::bail!("timed out without receiving the chat echo")
 }

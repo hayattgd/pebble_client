@@ -6,13 +6,15 @@ use bevy_voxel_world::prelude::*;
 use crate::blocks::{self, BlockId};
 use crate::chat::Chat;
 use crate::network::NetCommand;
+use crate::pose::Pose;
 use crate::session::{Net, NetStatus};
+use crate::survival::{GameMode, Survival};
 use crate::terrain::MAX_HEIGHT;
 use crate::ui::inventory::InventoryView;
+use crate::ui::popup::PopupUi;
 use crate::world::MainWorld;
 use crate::world_save::WorldEdits;
 
-pub(crate) const EYE_HEIGHT: f32 = 1.62;
 pub(crate) const PLAYER_RADIUS: f32 = 0.3;
 pub(crate) const PLAYER_HEIGHT: f32 = 1.8;
 pub(crate) const WALK_SPEED: f32 = 5.6;
@@ -60,6 +62,9 @@ pub(crate) struct Player {
     pub(crate) fly: bool,
     pub(crate) on_ground: bool,
     pub(crate) spawn: Vec3,
+    /// Current pose; packed into every outgoing `pose_motion` (see
+    /// [`crate::pose`]).
+    pub(crate) pose: Pose,
 }
 
 impl Player {
@@ -72,11 +77,16 @@ impl Player {
             fly: true,
             on_ground: false,
             spawn,
+            pose: Pose::Stand,
         }
     }
 
     pub(crate) fn eye(&self) -> Vec3 {
-        self.position + Vec3::Y * EYE_HEIGHT
+        self.position + Vec3::Y * self.pose.eye_height()
+    }
+
+    pub(crate) fn body_height(&self) -> f32 {
+        self.pose.body_height()
     }
 
     pub(crate) fn rotation(&self) -> Quat {
@@ -120,10 +130,12 @@ pub(crate) fn update_player(
     mut player: ResMut<Player>,
     state: Res<ClientState>,
     chat: Res<Chat>,
+    popup: Res<PopupUi>,
+    mut survival: ResMut<Survival>,
     mut camera: Query<&mut Transform, With<CameraMarker>>,
 ) {
-    // Typing must not move the player or the camera.
-    if chat.open {
+    // Typing or being dead freezes the player and the camera.
+    if chat.open || popup.is_open() || survival.dead {
         return;
     }
 
@@ -139,9 +151,47 @@ pub(crate) fn update_player(
         player.velocity = Vec3::ZERO;
     }
     if keys.just_pressed(KeyCode::KeyR) {
+        survival.respawn();
         player.position = player.spawn;
         player.velocity = Vec3::ZERO;
         player.on_ground = false;
+        player.pose = Pose::Stand;
+    }
+
+    // Pose shortcuts mirror the reference client (Z sit, X swim, G crawl,
+    // K ride); `;pose` in chat sets the same state. Space stands back up.
+    if keys.just_pressed(KeyCode::KeyZ) {
+        player.pose = if player.pose == Pose::Sit {
+            Pose::Stand
+        } else {
+            Pose::Sit
+        };
+        player.velocity = Vec3::ZERO;
+    }
+    if keys.just_pressed(KeyCode::KeyX) {
+        player.pose = if player.pose == Pose::Swim {
+            Pose::Stand
+        } else {
+            Pose::Swim
+        };
+    }
+    if keys.just_pressed(KeyCode::KeyG) {
+        player.pose = if player.pose == Pose::Crawl {
+            Pose::Stand
+        } else {
+            Pose::Crawl
+        };
+    }
+    if keys.just_pressed(KeyCode::KeyK) {
+        player.pose = if player.pose == Pose::Ride {
+            Pose::Stand
+        } else {
+            Pose::Ride
+        };
+        player.velocity = Vec3::ZERO;
+    }
+    if player.pose.is_seated() && keys.just_pressed(KeyCode::Space) {
+        player.pose = Pose::Stand;
     }
 
     let forward = Vec3::new(-player.yaw.sin(), 0.0, -player.yaw.cos());
@@ -179,34 +229,59 @@ pub(crate) fn update_player(
         } else {
             0.0
         };
-        player.velocity = input * speed + Vec3::Y * vertical * speed;
+        // Sitting/riding pins horizontal movement even in fly mode.
+        let walk = if player.pose.is_seated() {
+            Vec3::ZERO
+        } else {
+            input
+        };
+        player.velocity = walk * speed * player.pose.speed_scale() + Vec3::Y * vertical * speed;
     } else {
         let speed = if sprinting { SPRINT_SPEED } else { WALK_SPEED };
-        player.velocity.x = input.x * speed;
-        player.velocity.z = input.z * speed;
-        player.velocity.y -= GRAVITY * dt;
+        let walk = (if player.pose.is_seated() {
+            Vec3::ZERO
+        } else {
+            input
+        }) * player.pose.speed_scale();
+        player.velocity.x = walk.x * speed;
+        player.velocity.z = walk.z * speed;
 
-        if player.on_ground && keys.just_pressed(KeyCode::Space) {
+        if player.pose == Pose::Swim {
+            // Swimming is the one pose with a wire bit; it also gets buoyant
+            // local movement so the pose is not purely cosmetic.
+            player.velocity.y -= GRAVITY * 0.25 * dt;
+            if keys.pressed(KeyCode::Space) {
+                player.velocity.y = 4.5;
+                player.on_ground = false;
+            } else if keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight) {
+                player.velocity.y = -3.0;
+            }
+        } else {
+            player.velocity.y -= GRAVITY * dt;
+        }
+
+        if player.on_ground && keys.just_pressed(KeyCode::Space) && !player.pose.is_seated() {
             player.velocity.y = JUMP_SPEED;
             player.on_ground = false;
         }
     }
 
+    let body_height = player.body_height();
     let mut next = player.position;
     next.x += player.velocity.x * dt;
-    if collides(&world, next) {
+    if collides(&world, next, body_height) {
         next.x = player.position.x;
         player.velocity.x = 0.0;
     }
 
     next.z += player.velocity.z * dt;
-    if collides(&world, next) {
+    if collides(&world, next, body_height) {
         next.z = player.position.z;
         player.velocity.z = 0.0;
     }
 
     next.y += player.velocity.y * dt;
-    if collides(&world, next) {
+    if collides(&world, next, body_height) {
         if player.velocity.y < 0.0 {
             player.on_ground = true;
         }
@@ -228,11 +303,11 @@ pub(crate) fn update_player(
     }
 }
 
-pub(crate) fn collides(world: &VoxelWorld<'_, '_, MainWorld>, feet: Vec3) -> bool {
+pub(crate) fn collides(world: &VoxelWorld<'_, '_, MainWorld>, feet: Vec3, height: f32) -> bool {
     let min_x = (feet.x - PLAYER_RADIUS).floor() as i32;
     let max_x = (feet.x + PLAYER_RADIUS).floor() as i32;
     let min_y = feet.y.floor() as i32;
-    let max_y = (feet.y + PLAYER_HEIGHT).floor() as i32;
+    let max_y = (feet.y + height).floor() as i32;
     let min_z = (feet.z - PLAYER_RADIUS).floor() as i32;
     let max_z = (feet.z + PLAYER_RADIUS).floor() as i32;
 
@@ -259,11 +334,13 @@ pub(crate) fn target_and_interact(
     mut world: VoxelWorld<MainWorld>,
     net: Res<Net>,
     status: Res<NetStatus>,
-    chat: Res<Chat>,
+    mut chat: ResMut<Chat>,
+    popup: Res<PopupUi>,
+    mut survival: ResMut<Survival>,
     mut edits: ResMut<WorldEdits>,
 ) {
-    // Clicks while typing are text selection, not edits.
-    if chat.open {
+    // Clicks while typing (or after dying) are not edits.
+    if chat.open || popup.is_open() || survival.dead {
         target.0 = None;
         return;
     }
@@ -299,6 +376,9 @@ pub(crate) fn target_and_interact(
             if block != blocks::BEDROCK {
                 world.set_voxel(position, WorldVoxel::Air);
                 edits.record(position, blocks::AIR);
+                if survival.mode == GameMode::Survival {
+                    survival.add(block, 1);
+                }
                 if status.editable {
                     if let Some(handle) = &net.0 {
                         handle.send(NetCommand::Edit {
@@ -320,7 +400,7 @@ pub(crate) fn target_and_interact(
         if position.y < 1 || position.y > MAX_HEIGHT + 4 {
             return;
         }
-        if player_intersects_block(position, player.position) {
+        if player_intersects_block(position, player.position, player.body_height()) {
             return;
         }
         if matches!(
@@ -328,6 +408,10 @@ pub(crate) fn target_and_interact(
             WorldVoxel::Air | WorldVoxel::Unset
         ) {
             let block = state.hotbar[state.selected];
+            if survival.mode == GameMode::Survival && !survival.take(block) {
+                chat.push_system(format!("out of {}", blocks::def_of(block).name));
+                return;
+            }
             world.set_voxel(position, WorldVoxel::Solid(block));
             edits.record(position, block);
             if status.editable {
@@ -342,11 +426,11 @@ pub(crate) fn target_and_interact(
     }
 }
 
-pub(crate) fn player_intersects_block(block: IVec3, feet: Vec3) -> bool {
+pub(crate) fn player_intersects_block(block: IVec3, feet: Vec3, height: f32) -> bool {
     let min = block.as_vec3();
     let max = min + Vec3::ONE;
     let player_min = feet + Vec3::new(-PLAYER_RADIUS, 0.0, -PLAYER_RADIUS);
-    let player_max = feet + Vec3::new(PLAYER_RADIUS, PLAYER_HEIGHT, PLAYER_RADIUS);
+    let player_max = feet + Vec3::new(PLAYER_RADIUS, height, PLAYER_RADIUS);
     min.x < player_max.x
         && max.x > player_min.x
         && min.y < player_max.y
@@ -361,8 +445,10 @@ pub(crate) fn hotbar_input(
     mut state: ResMut<ClientState>,
     chat: Res<Chat>,
     view: Res<InventoryView>,
+    popup: Res<PopupUi>,
+    survival: Res<Survival>,
 ) {
-    if chat.open {
+    if chat.open || popup.is_open() || survival.dead {
         return;
     }
 

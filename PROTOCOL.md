@@ -4,6 +4,16 @@ This document is derived from **live captures of build 2026121207**
 (`logs/join.log`, `logs/leave.log`) and was **round-trip verified against the
 official server** by `verifies_cells_layout_against_live_server` in `src/live_test.rs`.
 
+> **Current server build (2026-12-18): `2026121602`.** A `hello` carrying
+> `build: 2026121207` is now answered with
+> `{"type":"update_required","build":2026121602}`, so the client sends
+> `2026121602` (`network::BUILD` / `LIVE_BUILD`). Live `2026121602` captures
+> are in `logs/2026121602_packets.log` and `.json.log`; the handshake, world,
+> snapshot, edit, chat, pose and progress wire shapes are structurally
+> unchanged from `2026121207`. The 1602 profile/inventory size differences are
+> noted below; 1602 block IDs are still unknown (see
+> `pebble-re/docs/BLOCKS.md`, "Current build 2026121602").
+
 The community notes in `pebble-re/` were written against builds `2026121203/04`
 and are partly outdated — see [Divergences](#divergences-from-pebble-re-docs).
 Where the two disagree, the captures win. Regenerate the evidence with:
@@ -51,7 +61,7 @@ cargo test -- --ignored --nocapture cells            # live round-trip (see AGEN
   "name": "qwen",
   "invite": null,
   "reconnect": "<64-hex token>",
-  "build": 2026121207
+  "build": 2026121602
 }
 ```
 
@@ -139,14 +149,22 @@ After `joined` the server pushes `clock`, `mob_roles`, `dungeon`,
 ```
 
 **`cells` = standard base64 of a packed record stream** — no header, no
-compression, 7 bytes per edited cell, little-endian:
+compression, 7 bytes per ordinary edited cell, little-endian:
 
 | offset | size | field   | type              |
 | -----: | ---: | ------- | ----------------- |
 |      0 |    2 | `x`     | u16 LE            |
 |      2 |    2 | `z`     | u16 LE            |
-|      4 |    1 | `y`     | u8 (grows upward) |
+|      4 |    1 | `y`     | u8 (grows upward; bit 7 = extended) |
 |      5 |    2 | `state` | u16 LE            |
+
+Extended records (official Hall/dimension snapshots, documented in the updated
+`pebble-re/PROTOCOL.md` and implemented by `pebble-re/client/protocol.py`) set
+bit 7 of the `y` byte, clear it to recover `y`, and append a 2-byte LE
+extension after `state` (observed `0xffde` / `0xffdf`), making the record 9
+bytes. Example: `56 00 3f 00 c0 00 18 df ff` = `(x=86, z=63, y=64, state=6144,
+extra=0xffdf)`. Both encodings must be accepted; no extended record appears in
+`logs/join.log`.
 
 JSON `position` arrays are `[x, y, z]`, so a record stores them as `(x, z, y)`.
 The stream is a sparse **edit overlay** — only cells differing from the terrain
@@ -169,12 +187,13 @@ Evidence for the layout:
    to `(49,172,65)` and no other — a `(x,y,z)` or `(z,x,y)` layout would have
    moved the change to a different record and failed the assertion.
 
-> The community docs (`pebble-re/docs/WORLD.md` §5) describe `cells` as a
-> "6-varint LEB128 stream". That reading only holds while every coordinate byte
-> is `< 0x80`; their sample record `(67, 0, 93, 1, 65, 1539)` is exactly the
+> The older community docs (`pebble-re/docs/WORLD.md` §5) described `cells` as
+> a "6-varint LEB128 stream". That reading only holds while every coordinate
+> byte is `< 0x80`; their sample record `(67, 0, 93, 1, 65, 1539)` is exactly the
 > fixed layout above (`x=67, z=349, y=65, state=3203`) with the u16 halves read
 > as separate "varints". A payload containing a byte ≥ 0x80 (e.g. `ac 00` = z 172)
-> breaks the varint parse.
+> breaks the varint parse. Updated `pebble-re` docs now agree on fixed records
+> plus the extended `y` bit-7 form.
 
 ### Edits
 
@@ -331,6 +350,13 @@ decodes to the local Mud block.
 - `get_progress` (no fields) → `{"type":"progress","index":N,"total":T,"data":"…"}`.
   `data` is **base64 of a slice of one gzip stream**; concatenating the pages in
   `index` order and gunzipping yields a single JSON profile.
+- **Empty-progress sentinel**: `{"type":"progress","index":0,"total":0,"data":""}`
+  means the account has no saved profile yet (new account/reset state); the
+  official client logs `Progress: empty sentinel (new account)` and keeps no
+  profile. The live 2026121602 server returned this sentinel (along with
+  `joined.revision: 0` and an empty `block_snapshot_cells`) for `qwen` on
+  2026-12-18. This client emits `NetEvent::InventoryEmpty` and shows an
+  explicit empty-progress state instead of waiting for pages forever.
 - Pages are **not** adjacent to the request: in `logs/join.log` the request is
   frame 11 and the first page frame 90, with keepalive pings in between. The
   last capture (2026-12-15) had `total: 113`, indices `0..112`, pages of
@@ -342,6 +368,12 @@ decodes to the local Mud block.
   (`arts` 4 703 294 B, `book` 1 908 342 B, `inventory` 2 828 B, …); the copy
   the official client uploaded in the same session was 6 797 492 bytes with
   the same 26 keys. Treat the size as account-dependent, not a constant.
+- Build `2026121602` post-wipe live check (2026-12-18): `qwen`'s profile was
+  27 pages / ~1.24 MB inflated with 26 top-level keys, `inventory.main` had
+  **45 slots** (up from 36 in 1207), `inventory` had 20 keys (the 1207 19 plus
+  `door_keys`), and 0 non-empty stacks. The 1602 `save_progress` upload in the
+  capture also has 45 main slots and `door_keys` (and 25 top-level keys on the
+  wiped account).
 - The official client uploads the whole document back as `save_progress`
   pages (`index`/`total`/`data`, 126–127 pages, 947 KB gzipped) roughly every
   12 s while playing, and the server answers `{"type":"progress_saved"}` with
@@ -351,6 +383,40 @@ decodes to the local Mud block.
   client in this repo only ever **reads** `progress` and never sends
   `save_progress`.
 - Page payloads are ~10 KB base64 → frames stay under the 16384-byte cap.
+
+## Commands (no command packet)
+
+Build `2026121207` has **no command packet**. Commands are intended to be sent
+to the server as ordinary chat: the only client chat channel is `channel_chat`,
+and `/`-prefixed text is forwarded on it. The reference client
+(`pebble-re/client/app.py`'s `execute_command`) does exactly this — `/` text
+goes out as a **global** `channel_chat` (`client/README.md`: "Outgoing text
+beginning with `/` is also sent as global `channel_chat` text").
+
+Capture evidence (`packets.log`, 2026-12-16, official client with heavy
+`/realm` use): **no command frame and no `channel_chat` containing `/` text
+appears**. The captured `/realm` actions instead show the official client's own
+dispatcher (`0x1400685e0`) issuing `join`, `lookup_dimensions`, `watch_realms`,
+`peek_realm` and `about_dimension` frames. So the capture does not expose a
+command packet; this client still forwards `/...` as chat per the requested
+protocol.
+
+This client's convention:
+
+- `;` is the **local** command prefix (never sent): `;help`, `;commands`,
+  `;list`, `;realm [name]`, `;pose`, `;pos`, `;seed`, `;fly`, `;kill`, `;spawnpoint`,
+  `;tp <x> <y> <z> [yaw pitch]` (`~` relative), `;dim home|hall`, `;home`,
+  `;say`, `;clearchat`, `;inv`, `;save`, `;load`, `;quit`, plus pose shortcuts.
+- Plain text **and every `/command`** (including `/commands`, `/realm`, `/dim`,
+  `/effect`, `/creative`, …) are forwarded verbatim as `channel_chat` with
+  `global: true`; slash commands are not intercepted.
+- `;realm` with no argument prints the current realm and the public dimension
+  titles (from server `realms`, `dimension_directory`, `dimension_entries`);
+  `;realm NAME` resolves a title case-insensitively (or a key) and sends
+  `join {"kind":"dimension","key":…}` — matching the captured `/realm`
+  behaviour (the official client resolves locally and sends `join`, not chat).
+- Known official commands typed with `;` that this client cannot perform
+  (`;give`, `;gamemode`, `;msg`, …) print a local "not available" line.
 
 ## Chat
 
@@ -419,6 +485,25 @@ instead of `styled_chat`, including for its own echo:
   official client always received `styled_chat`, so every recorded frame still
   uses that form.
 
+### Other chat-shaped frames
+
+The reference client (`pebble-re/client/`) accepts more than the two captured
+forms, and so does this client:
+
+- `supporter_chat` — the styled variant; same fields as `styled_chat`.
+- `channel_chat` (S→C) — a server-relayed `channel_chat`. `global` selects the
+  global channel; `friends:true` marks the friends channel.
+- **Sender-less notices** — a `styled_chat` (or `chat`) with no `from`, or with
+  an empty `from.name`, is a server notice, not a malformed chat line. Render
+  its `text` as a system line.
+- `join_leave` — `{name, joined, first?}`; render `"<name> joined/left the
+  server"`. `first:true` appears on a player's first join.
+- `death_notice` — render as a death line (`text` or `message`).
+
+Only `styled_chat`/`chat` are captured from the real server; the others come
+from `pebble-re/client/`'s accepted set and the type catalog. Treat them as
+receive-side tolerance, not as captured traffic.
+
 ### Delivery scope (what a session actually receives)
 
 Receive is **not** broken: the same client that "saw no chat" in its home world
@@ -444,8 +529,12 @@ C→S frames. The `chat` vs `styled_chat` split is server-side per session (the
 official client's 1207 send latch is `app+0x6215`, see
 `docs/CHAT_RESEARCH.md`), not something a recipient can request.
 
-Practical consequence for this client: it renders every `chat`/`styled_chat`
-frame it is sent and never echoes locally. To watch the public conversation,
+A live check on 2026-12-16 (`session_receives_global_chat_in_the_hall`) joined
+the hall, sent one `channel_chat` and received its own `styled_chat` echo in
+about two seconds, so the receive path and `global:true` send are working; the
+missing home messages are the routing above, not a decode bug. This client
+renders every `chat`/`styled_chat` frame it is sent and never echoes locally.
+To watch the public conversation,
 join the hall (`--online --hall`) instead of the home world; a home session
 only sees what is said into that home world.
 
@@ -474,8 +563,10 @@ control.
 Sent once right after `welcome`; `players` is `[]` when nobody has a style.
 `style` is a colour name (`gold` observed).
 
-No other chat type appears in any capture (no `chat`, `chat_styled`, S→C
-`channel_chat`, `direct_chat` or `confirmation`).
+The committed captures contain only `styled_chat` (the plain live `chat` form
+is documented above). No capture contains `supporter_chat`, a sender-less
+notice, S→C `channel_chat`, `direct_chat` or `confirmation`; those are accepted
+on receive for tolerance.
 
 ## Inventory (inside the profile)
 
@@ -483,13 +574,18 @@ There is no inventory message: item stacks live in the `progress` profile
 under `inventory` (2 828 bytes of the ~6.6 MB document). Read it with
 `get_progress`; never upload `save_progress` (see above).
 
-Schema measured on account `qwen` (2026-12-15). The profile has 26 top-level
-keys; `inventory` holds 19:
+Schema measured on account `qwen` (2026-12-15, build 1207). The profile has
+26 top-level keys; `inventory` holds 19:
 
 ```
 armor backpack bottles campfire_pork cape cart chests coins containers
 lantern main next_id pouch production quiver ring sel shield wallet
 ```
+
+Build `2026121602` adds `door_keys` (`null` on the wiped account), making 20
+inventory keys; `pebble-re/docs/ITEMS.md` §2.5.7 notes the 1602 item id space
+is 256–749 (650–749 new, 625 renamed Magnetic Dust), while block and item
+registries stay separate.
 
 `pebble-re/docs/ITEMS.md` §1.4 recovers the `Inventory` struct as 18 fields and
 names 16 of them; the capture has all 16 plus `campfire_pork`, `chests` and
@@ -498,7 +594,7 @@ describe.
 
 | field        | value                                                     |
 | ------------ | --------------------------------------------------------- |
-| `main`       | 36 slots, `{id,n,data}` (+ optional `mat`, `trim`)         |
+| `main`       | 36 slots in 1207, **45 slots in 1602**; `{id,n,data}` (+ optional `mat`, `trim`) |
 | `sel`        | `5` (hotbar index; see open questions)                     |
 | `containers` | `{"2": […50 slots…]}`                                      |
 | `chests`     | `[]` — chest *contents* come from `get_chests`/`open_chest` |
@@ -538,8 +634,8 @@ show raw ids.
 
 | message                                     | direction | cadence (capture)                     | fields                                                       |
 | ------------------------------------------- | --------- | ------------------------------------- | ------------------------------------------------------------ |
-| `pose_motion`                               | C→S       | ~10 Hz (48 in 4.65 s)                 | `position:[x,y,z]`, `yaw`, `motion` (u64, semantics unknown) |
-| `poses_moving`                              | S→C       | ~20 Hz (390 frames)                   | `players:[{id,position,yaw}]`, `motions:[]` (parallel array) |
+| `pose_motion`                               | C→S       | ~10 Hz (48 in 4.65 s)                 | `position:[x,y,z]`, `yaw`, `motion` (u64, see below)         |
+| `poses_moving`                              | S→C       | ~20 Hz (390 frames)                   | `players:[{id,position,yaw}]`, parallel `motions:[u64]` decoded to poses (`Pose::from_motion`) and rendered as scaled capsules; `motion` has no sit/crawl/ride bit (see below) |
 | `outfits`                                   | S→C       | ~0.35 s                               | `players:[{id,outfit:{look,held,armor[],shield,…}}]`         |
 | `get_player_head_look` / `player_head_look` | C→S / S→C | one per roster player, ~108 ms apart  | `owner` / `owner`, `look`                                    |
 | `ping` / `pong`                             | C→S / S→C | bursty (73 gaps ≤ 1 s, one 9.5 s gap) | `nonce` (u64)                                                |
@@ -548,26 +644,69 @@ show raw ids.
 **not always exactly**: 69/73 pongs carried `ping.nonce + 1`, 4 carried it
 unchanged. Treat `pong` as an ACK; the exact rule is an open question.
 
-## Message inventory (89 types observed)
+### `pose_motion.motion` (u64)
 
-Client → server (42): `channel_chat client_info clock close_chest edit_blocks
-find_bottle get_auction get_bed_claims get_block_snapshot get_chests
-get_furnaces get_ground_items get_hung_pictures get_paintings
-get_player_head_look get_player_heads get_progress get_realm_props
-get_shared_books get_signs get_vehicles hello join leaderboard leaving
-list_realms living_mobs lookup_dimensions milestone open_chest outfit
-peek_realm ping portal_lead portal_opened pose_motion publish_head_look
-save_progress shop_ask vitals watch_realms wearing`
+Static analysis of the official encoder (`0x1402f33f0`, serializer
+`0x141124500`) and the reference client
+(`pebble-re/client/protocol.py`) recover the 14-byte Motion layout packed into
+the u64:
 
-Server → client (50): `auction_board bed_claims block_snapshot_cells
+| bits    | field                                                        |
+| ------- | ------------------------------------------------------------ |
+| 0..7    | action/swing counter (`world+0x61e8`)                        |
+| 8..15   | primary flags (sneaking, sprinting, moving, blocking, using item, swinging, holding right/left) |
+| 16..23  | signed head pitch in degrees (round and clamp to -90..90)    |
+| 24..35  | held-item descriptor nibbles                                 |
+| 36..39  | hurt/event counter low nibble                                |
+| 40      | dead flag                                                    |
+| 41      | activity flag                                                |
+| 42..47  | secondary flags (airborne, flying, swimming, …)              |
+| 48..63  | `(world_time_ms % 65535) + 1`                                |
+
+**There is no official sit/crawl/ride bit.** The official client keeps those
+in separate simulation state; minecart riding is carried by
+`ride_vehicle`/`vehicle_moved`. Only swimming is observable on the wire
+(`MOTION2_SWIMMING`, bit 44). Captures show the server relaying `motion`
+verbatim to peers; it does not validate the stage bits.
+
+This client still makes every pose visible on the wire (`src/pose.rs`) by using
+fields the server relays unchanged:
+
+| pose  | wire encoding in `motion`                                  |
+| ----- | ---------------------------------------------------------- |
+| stand | stage 0, no flags                                          |
+| swim  | `MOTION2_SWIMMING` (bit 44), stage 0                       |
+| sit   | `pose_stage` = 1 (bits 45..47)                             |
+| crawl | primary sneak flag (bit 8) **and** `pose_stage` = 2        |
+| ride  | `pose_stage` = 3                                           |
+
+The stage values are a **client convention**: the official encoder fills those
+three bits from the item-use stage (`world+0x61eb` low 3 bits). They are not
+capture-verified pose semantics, but they are the only free fields in the u64
+and the server does not validate them. `net_pose` sends immediately when the
+pose changes, in addition to the ~10 Hz movement update.
+
+## Message inventory (92 types observed)
+
+Client → server (45): `about_dimension channel_chat client_info clock
+close_chest edit_blocks find_bottle get_auction get_bed_claims
+get_block_snapshot get_chests get_furnaces get_ground_items get_hung_pictures
+get_paintings get_player_head_look get_player_heads get_progress
+get_realm_props get_shared_books get_signs get_vehicles hello join
+leaderboard leaving list_realms living_mobs lookup_dimensions milestone
+open_chest outfit peek_realm ping portal_closed portal_lead portal_opened
+pose_motion publish_head_look save_progress shop_ask vitals watch_realms
+wearing`
+
+Server → client (54): `auction_board bed_claims block_snapshot_cells
 blocks_changed chat chest_committed chest_opened chests chests_changed clock
-dimension_added dimension_directory dimension_entries dungeon friends
-friends_page furnaces game_mode grave_owned ground_items hung_pictures
+dimension_about dimension_added dimension_directory dimension_entries dungeon
+friends friends_page furnaces game_mode grave_owned ground_items hung_pictures
 join_leave joined leaderboard mob_roles name_styles operator outfits
-painting_shared player_head_look player_heads pong poses poses_moving
-preview_clock progress progress_saved realm_peek realm_props realms
-recent_paintings roster shared_book shop_state signs styled_chat vehicles
-watched_poses wearing welcome`
+painting_shared player_head_look player_heads pong portal_closed portal_lead
+portal_opened poses poses_moving preview_clock progress progress_saved
+realm_peek realm_props realms recent_paintings roster shared_book shop_state
+signs styled_chat vehicles watched_poses wearing welcome`
 
 `operator` and `game_mode` (S→C) come from `tools/proxy.py`'s forced-mode
 injection, not from the real server, so treat them as tooling artefacts.
@@ -603,7 +742,7 @@ variants like `block_snapshot_page`) remain undocumented here.
 
 | topic                          | community docs (build …03/04)          | capture / live check (build …07)             |
 | ------------------------------ | -------------------------------------- | -------------------------------------------- |
-| `cells` payload                | 6-varint LEB128 stream (`WORLD.md` §5) | fixed 7-byte records (see above)             |
+| `cells` payload                | 6-varint LEB128 stream (`WORLD.md` §5) | fixed 7-byte records + 9-byte extended (`y` bit 7) records (see above) |
 | styled chat type               | `chat_styled` (`PROTOCOL.md` catalog)  | `styled_chat`                                |
 | client chat tag                | `chat` (catalog also lists `channel_chat`) | `channel_chat` with `text`/`global`/`look` |
 | name style type                | `chat_name_styles`                     | `name_styles`                                |

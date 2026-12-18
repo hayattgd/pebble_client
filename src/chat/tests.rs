@@ -3,6 +3,9 @@ use std::path::PathBuf;
 
 use super::commands::{CommandAction, command_action};
 use super::*;
+use crate::network::JoinRealm;
+use crate::pose::Pose;
+use crate::survival::GameMode;
 
 /// Unique per-test history file, cleared before use.
 fn history_path(name: &str) -> PathBuf {
@@ -22,7 +25,7 @@ fn classifies_chat_submissions() {
     assert_eq!(command_action(";seed"), CommandAction::Seed);
     assert_eq!(command_action(";fly"), CommandAction::Fly);
     assert_eq!(command_action(";spawn"), CommandAction::Spawn);
-    assert_eq!(command_action(";clear"), CommandAction::Clear);
+    assert_eq!(command_action(";clear"), CommandAction::ClearChat);
     assert_eq!(command_action(";inv"), CommandAction::Inventory);
     assert_eq!(command_action(";inventory"), CommandAction::Inventory);
     assert_eq!(command_action(";save"), CommandAction::SaveWorld(None));
@@ -40,20 +43,129 @@ fn classifies_chat_submissions() {
     );
     assert_eq!(command_action(";quit"), CommandAction::Quit);
     assert_eq!(command_action(";exit"), CommandAction::Quit);
-    // Plain text and slash commands are forwarded verbatim.
+    assert_eq!(
+        command_action(";say hello there"),
+        CommandAction::Say("hello there".to_owned())
+    );
+    // Poses: listing, setting and aliases.
+    assert_eq!(command_action(";pose"), CommandAction::Pose(None));
+    assert_eq!(
+        command_action(";pose SIT"),
+        CommandAction::Pose(Some(Pose::Sit))
+    );
+    assert_eq!(
+        command_action(";pose crawl"),
+        CommandAction::Pose(Some(Pose::Crawl))
+    );
+    assert_eq!(
+        command_action(";pose off"),
+        CommandAction::Pose(Some(Pose::Stand))
+    );
+    assert_eq!(command_action(";sit"), CommandAction::Pose(Some(Pose::Sit)));
+    assert_eq!(
+        command_action(";stand"),
+        CommandAction::Pose(Some(Pose::Stand))
+    );
+    assert_eq!(
+        command_action(";pose dance"),
+        CommandAction::BadPose("dance".to_owned())
+    );
+    // Plain text and every `/command` are sent to the server as chat.
     assert_eq!(
         command_action("  hello there  "),
         CommandAction::Send("hello there".to_owned())
+    );
+    assert_eq!(
+        command_action("/commands"),
+        CommandAction::Send("/commands".to_owned())
     );
     assert_eq!(
         command_action("/help"),
         CommandAction::Send("/help".to_owned())
     );
     assert_eq!(
-        command_action("/w qwen hi"),
-        CommandAction::Send("/w qwen hi".to_owned())
+        command_action("/realm hall"),
+        CommandAction::Send("/realm hall".to_owned())
     );
-    // Unknown local commands stay local instead of reaching the server.
+    assert_eq!(
+        command_action("/realm"),
+        CommandAction::Send("/realm".to_owned())
+    );
+    assert_eq!(
+        command_action("/tp 1 2 3"),
+        CommandAction::Send("/tp 1 2 3".to_owned())
+    );
+    assert_eq!(
+        command_action("/dim hall"),
+        CommandAction::Send("/dim hall".to_owned())
+    );
+    assert_eq!(
+        command_action("/pose sit"),
+        CommandAction::Send("/pose sit".to_owned())
+    );
+    assert_eq!(
+        command_action("/creative"),
+        CommandAction::Send("/creative".to_owned())
+    );
+    assert_eq!(
+        command_action("/survival"),
+        CommandAction::Send("/survival".to_owned())
+    );
+    assert_eq!(
+        command_action("/give torch 64"),
+        CommandAction::Send("/give torch 64".to_owned())
+    );
+    assert_eq!(
+        command_action("/msg qwen hi"),
+        CommandAction::Send("/msg qwen hi".to_owned())
+    );
+    assert_eq!(
+        command_action("/clear"),
+        CommandAction::Send("/clear".to_owned())
+    );
+    // Local extensions use `;`.
+    assert_eq!(command_action(";commands"), CommandAction::Help);
+    assert_eq!(
+        command_action(";survival"),
+        CommandAction::GameMode(GameMode::Survival)
+    );
+    assert_eq!(
+        command_action(";creative"),
+        CommandAction::GameMode(GameMode::Creative)
+    );
+    assert_eq!(
+        command_action(";spectator"),
+        CommandAction::Unsupported(";spectator".to_owned())
+    );
+    assert_eq!(command_action(";list"), CommandAction::List);
+    assert_eq!(command_action(";kill"), CommandAction::Kill);
+    assert_eq!(command_action(";spawnpoint"), CommandAction::SpawnPoint);
+    assert_eq!(
+        command_action(";tp 1 2 3"),
+        CommandAction::Teleport("1 2 3".to_owned())
+    );
+    assert_eq!(
+        command_action(";say hello"),
+        CommandAction::Say("hello".to_owned())
+    );
+    assert_eq!(command_action(";realm"), CommandAction::Realm(None));
+    assert_eq!(
+        command_action(";dim hall"),
+        CommandAction::JoinRealm(JoinRealm::Hall)
+    );
+    assert_eq!(
+        command_action(";dim home"),
+        CommandAction::JoinRealm(JoinRealm::Home)
+    );
+    assert_eq!(
+        command_action(";pose sit"),
+        CommandAction::Pose(Some(Pose::Sit))
+    );
+    assert_eq!(
+        command_action(";msg qwen hi"),
+        CommandAction::Unsupported(";msg qwen hi".to_owned())
+    );
+    // Unknown commands stay local instead of reaching the server.
     assert_eq!(
         command_action(";bogus arg"),
         CommandAction::Unknown(";bogus arg".to_owned())
@@ -65,16 +177,38 @@ fn renders_chat_lines() {
     let global = ChatLine {
         from: "qwen".to_owned(),
         text: "hello test".to_owned(),
-        global: true,
+        channel: ChatChannel::Global,
+        realm: None,
     };
-    assert_eq!(global.render(), "[g] qwen: hello test");
+    assert_eq!(global.render(), "[global] qwen: hello test");
 
     let local = ChatLine {
         from: "88Fruits".to_owned(),
         text: "hi".to_owned(),
-        global: false,
+        channel: ChatChannel::World,
+        realm: None,
     };
     assert_eq!(local.render(), "88Fruits: hi");
+
+    // A global line from another realm keeps the channel and tags the realm.
+    let cross_realm = ChatLine {
+        from: "MillieMoo".to_owned(),
+        text: "anyone here?".to_owned(),
+        channel: ChatChannel::Global,
+        realm: Some("hall".to_owned()),
+    };
+    assert_eq!(
+        cross_realm.render(),
+        "[global] MillieMoo (hall): anyone here?"
+    );
+
+    let friends = ChatLine {
+        from: "ABuREmdet".to_owned(),
+        text: "psst".to_owned(),
+        channel: ChatChannel::Friends,
+        realm: None,
+    };
+    assert_eq!(friends.render(), "[friends] ABuREmdet: psst");
 
     let mut chat = Chat::default();
     chat.push_system("fly on");
@@ -173,7 +307,8 @@ fn appends_and_reloads_chat_history() {
     chat.push(ChatLine {
         from: "qwen".to_owned(),
         text: "hi".to_owned(),
-        global: false,
+        channel: ChatChannel::World,
+        realm: None,
     });
 
     let saved = fs::read_to_string(&path).unwrap();

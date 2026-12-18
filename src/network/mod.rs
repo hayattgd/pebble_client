@@ -34,7 +34,11 @@ use worker::{Worker, is_timeout, send, tls_connect};
 
 pub const SERVER_HOST: &str = "pebbleworlds.com";
 pub const SERVER_PORT: u16 = 28443;
-pub const BUILD: u64 = 2026121207;
+/// Current server build. The server answered a `hello` carrying `2026121207`
+/// with `{"type":"update_required","build":2026121602}` (verified 2026-12-18);
+/// the wire schema here was captured against `2026121207` and is assumed
+/// unchanged until a fresh capture proves otherwise.
+pub const BUILD: u64 = 2026121602;
 pub const PROTOCOL_VERSION: u64 = 4;
 /// Horizontal wrap size observed on account `qwen`'s home realm (2026-12-14).
 /// Other accounts and other realms wrap at different limits and no packet
@@ -66,10 +70,21 @@ pub struct SessionInfo {
 pub enum NetCommand {
     /// Upload a local block edit as wire `state` (0 = air).
     Edit { position: [i32; 3], state: u16 },
-    /// Periodic movement report.
-    Pose { position: [f32; 3], yaw: f32 },
+    /// Periodic movement report, including the packed `motion` u64 (pose,
+    /// pitch and flying/swimming flags — see [`crate::pose`]).
+    Pose {
+        position: [f32; 3],
+        yaw: f32,
+        motion: u64,
+    },
     /// Send a chat line (wire type `channel_chat`, see [`chat_packet`]).
     Chat { text: String },
+    /// Send a raw JSON packet verbatim (Lua `pebble.send_packet`).
+    Raw(Value),
+    /// Join another realm on the existing connection (`/dim`, `/home`).
+    JoinRealm(JoinRealm),
+    /// Join a dimension realm by its key (`/realm <name>`).
+    JoinRealmKey(String),
     /// Ask for the profile again (`get_progress`).
     RequestProgress,
     /// Announce departure (the worker then closes the session).
@@ -78,7 +93,8 @@ pub enum NetCommand {
     Shutdown,
 }
 
-/// One chat line relayed by the server (`styled_chat` or plain `chat`).
+/// One chat line relayed by the server (`styled_chat`, plain `chat`,
+/// `supporter_chat` or a server → client `channel_chat`).
 ///
 /// The server echoes the client's own messages back in this same shape, so the
 /// game must not render a local copy.
@@ -87,8 +103,34 @@ pub struct ChatMessage {
     pub from_id: String,
     pub from_name: String,
     pub text: String,
+    /// `channel_chat.global`: true for the global channel, false for world.
+    /// The plain `chat` form omits it; the server then means global.
     pub global: bool,
+    /// `channel_chat.friends`: friends-only channel.
+    pub friends: bool,
     pub look: u64,
+    /// `from.realm.kind` (`home`, `hall`, `dimension`) — the realm the sender
+    /// was standing in, which is not necessarily the one we joined.
+    pub realm: Option<String>,
+}
+
+/// One player in the server roster (`roster` S→C).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosterPlayer {
+    pub id: String,
+    pub name: String,
+    /// `realm.kind` they are currently in (`home`, `hall`, `dimension`).
+    pub realm: Option<String>,
+    /// `realm.key` for dimensions or `realm.owner` for homes.
+    pub realm_key: Option<String>,
+}
+
+/// One dimension listed by the server (`realms`, `dimension_directory`,
+/// `dimension_entries`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RealmEntry {
+    pub key: String,
+    pub title: String,
 }
 
 /// One player's pose relayed in `poses` / `poses_moving`.
@@ -100,6 +142,8 @@ pub struct PlayerPose {
     pub id: String,
     pub position: [f32; 3],
     pub yaw: f32,
+    /// Parallel `motions` entry from `poses_moving`, when the server sends it.
+    pub motion: Option<u64>,
 }
 
 /// Events flowing from the network worker to the game.
@@ -109,6 +153,11 @@ pub enum NetEvent {
         terrain: u64,
         revision: u64,
         editable: bool,
+        /// `realm.kind` we ended up in (`home`, `hall`, `dimension`); used to
+        /// label chat from other realms.
+        realm: Option<String>,
+        /// `realm.key` for dimensions or `realm.owner` for homes.
+        realm_key: Option<String>,
     },
     Snapshot {
         revision: u64,
@@ -123,12 +172,21 @@ pub enum NetEvent {
     },
     /// A chat line, including the echo of our own messages.
     Chat(ChatMessage),
+    /// A sender-less server line: join/leave notices, deaths, announcements.
+    Notice(String),
     /// Poses of the players in the joined realm.
     Poses(Vec<PlayerPose>),
     /// Name colours from `name_styles` as `(player id, style name)`.
     NameStyles(Vec<(String, String)>),
+    /// Dimension directory entries learned from the server.
+    RealmDirectory(Vec<RealmEntry>),
+    /// Every player connected to the server (`roster`).
+    Roster(Vec<RosterPlayer>),
     /// Item stacks parsed out of the reassembled `progress` profile.
     Inventory(Inventory),
+    /// The server answered `get_progress` with its empty sentinel
+    /// (`total: 0`): a new account with no saved profile yet.
+    InventoryEmpty,
     Error(String),
     Disconnected(String),
 }
@@ -268,6 +326,8 @@ pub fn connect(
         reconnect: welcome["reconnect"].as_str().unwrap_or(token).to_owned(),
     };
 
+    // Ask for the realm directory so `/realm <name>` can resolve titles.
+    send(&mut stream, &json!({ "type": "list_realms" }))?;
     let realm = realm.packet(&info.player_id);
     send(&mut stream, &json!({ "type": "join", "realm": realm }))?;
 
@@ -282,6 +342,7 @@ pub fn connect(
 
     let worker = Worker {
         realm,
+        player_id: info.player_id.clone(),
         joined: false,
         bounds,
         progress: ProgressBuffer::default(),

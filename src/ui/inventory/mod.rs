@@ -63,6 +63,9 @@ pub(crate) struct InventoryView {
     pub(crate) open: bool,
     pub(crate) tab: InventoryTab,
     pub(crate) inventory: Option<Inventory>,
+    /// The server answered `get_progress` with its `total: 0` sentinel (a new
+    /// account with no saved profile yet), as opposed to still waiting.
+    pub(crate) profile_empty: bool,
     pub(crate) selected: Option<SlotRef>,
     pub(crate) hovered: Option<SlotRef>,
     /// Inspected item-hotbar index (the profile's `sel` on arrival).

@@ -1,3 +1,4 @@
+use bevy::ecs::system::SystemParam;
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
@@ -5,14 +6,26 @@ use bevy::window::{CursorOptions, PrimaryWindow};
 use bevy_voxel_world::prelude::*;
 
 use crate::app::{grab_cursor, release_cursor};
+use crate::lua::LuaMods;
 use crate::player::{ClientState, Player};
-use crate::session::Net;
+use crate::session::{Net, RealmDirectory, ServerRoster};
+use crate::survival::Survival;
 use crate::ui::inventory::InventoryView;
+use crate::ui::popup::PopupUi;
 use crate::world::{MainWorld, WorldSaveConfig, WorldSeed};
 use crate::world_save::WorldEdits;
 
 use super::commands::run_command;
 use super::{CHAT_CLOSED_LINES, CHAT_OPEN_LINES, Chat, ChatLine};
+
+#[derive(SystemParam)]
+pub(crate) struct ChatContext<'w> {
+    pub(crate) seed: Res<'w, WorldSeed>,
+    pub(crate) net: Res<'w, Net>,
+    pub(crate) directory: Res<'w, RealmDirectory>,
+    pub(crate) roster: Res<'w, ServerRoster>,
+    pub(crate) save_config: Res<'w, WorldSaveConfig>,
+}
 
 #[derive(Component)]
 pub(crate) struct ChatRoot;
@@ -36,14 +49,19 @@ pub(crate) fn chat_input(
     mut state: ResMut<ClientState>,
     mut cursors: Query<&mut CursorOptions, With<PrimaryWindow>>,
     mut player: ResMut<Player>,
-    seed: Res<WorldSeed>,
-    net: Res<Net>,
+    mut survival: ResMut<Survival>,
+    ctx: ChatContext,
+    mut mods: NonSendMut<LuaMods>,
+    popup: Res<PopupUi>,
     mut view: ResMut<InventoryView>,
     mut world: VoxelWorld<MainWorld>,
     mut edits: ResMut<WorldEdits>,
-    save_config: Res<WorldSaveConfig>,
     mut exit: MessageWriter<AppExit>,
 ) {
+    if popup.is_open() {
+        return;
+    }
+
     let mut submitted: Option<String> = None;
 
     // Wheel scrolls the chat history while the composer is open.
@@ -135,10 +153,14 @@ pub(crate) fn chat_input(
             &mut chat,
             &mut view,
             &mut player,
-            seed.0,
-            &net,
+            &mut survival,
+            ctx.seed.0,
+            &ctx.net,
+            &ctx.directory,
+            &ctx.roster,
+            &mut mods,
             &mut exit,
-            &save_config.default_name,
+            &ctx.save_config.default_name,
             &mut world,
             &mut edits,
         );

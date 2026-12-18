@@ -8,9 +8,11 @@
 //! The code is split by responsibility:
 //!
 //! - [`app`] / [`cli`] — app assembly, startup setup and argument parsing.
-//! - [`player`] / [`world`] — movement and voxel world/save state.
+//! - [`player`] / [`pose`] / [`world`] — movement, poses and voxel world/save
+//!   state.
 //! - [`blocks`] / [`terrain`] / [`world_save`] — palette, generator and saves.
 //! - [`chat`] — chat log, composer, `;` commands and chat UI.
+//! - [`lua`] — Lua mods (`mods/*.lua`): `;commands`, `update(dt)`, local chat.
 //! - [`network`] / [`session`] / [`live_test`] — protocol session, event sync
 //!   and live protocol tests.
 //! - [`ui`] — HUD, creative inventory and read-only profile overlay.
@@ -22,10 +24,13 @@ mod cli;
 mod inventory;
 #[cfg(test)]
 mod live_test;
+mod lua;
 mod network;
 mod player;
+mod pose;
 mod protocol;
 mod session;
+mod survival;
 mod terrain;
 mod ui;
 mod world;

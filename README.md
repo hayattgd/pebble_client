@@ -12,7 +12,9 @@ terrain and local edits are uploaded live.
 Protocol notes come from the community reverse-engineering project
 [`notBlubbll/pebble-re`](https://github.com/notBlubbll/pebble-re) and from
 live captures of build `2026121207`; where they disagree, the captures win
-(see `PROTOCOL.md`).
+(see `PROTOCOL.md`). The server now requires build `2026121602` — the client
+sends that build number, while the wire details still come from the
+`2026121207` captures until a fresh capture is made.
 
 ## What works
 
@@ -32,6 +34,10 @@ live captures of build `2026121207`; where they disagree, the captures win
   hotbar slot onto another to swap; a floating icon follows the cursor.
 - Local world overlays: `;save`/`;load` or `--world NAME` persist the cells
   you placed or broke under `saves/` (needed to keep a rebuilt hall).
+- Client-local **survival mode** (`--survival`, `;survival`, `;creative`):
+  20 HP with fall, lava and drowning damage, regeneration, death and respawn,
+  per-block inventory counts with a starter kit, and a survival HUD (see
+  "Survival mode" below).
 - Approximate Pebble-style terrain palette and block names.
 - **Online mode**: handshake with a reconnect token, join the home realm,
   apply the server's `block_snapshot_cells` overlay, upload local edits via
@@ -54,6 +60,9 @@ cargo run --release -- --online --hall
 
 # same, with a local save overlay: loads saves/hall.json and autosaves on exit
 cargo run --release -- --online --hall --world hall
+
+# start in client-local survival mode (works offline and online)
+cargo run --release -- --survival
 ```
 
 Online mode reads the 64-hex reconnect token from `./reconnect_token` (or
@@ -97,29 +106,132 @@ a plain 2D image for the UI atlas.
 | Right click | Place selected block |
 | 1–9 / mouse wheel | Select hotbar block |
 | `[` / `]` | Cycle the selected hotbar slot through the whole palette |
-| T or ; | Open chat (`;` pre-fills the local command prefix; Enter sends, Esc closes) |
+| Z / X / G / K | Toggle sit / swim / crawl / ride pose (Space stands back up) |
+| T, / or ; | Open chat (`;` pre-fills the local prefix; Enter sends, Esc closes) |
 | Wheel / PageUp / PageDown | Scroll chat history while chat is open |
 | Up / Down | Recall previously sent chat lines |
 | E | Toggle inventory panel (creative blocks / read-only profile) |
 | F3 | Toggle debug overlay |
 | Esc | Release cursor (click to recapture) |
-| R | Respawn at the computed spawn point |
+| R | Respawn at the computed spawn point (also clears death in survival) |
 | `;save [NAME]` / `;load [NAME]` | Save or load the local overlay (`--world NAME` also autosaves) |
+| `;survival` / `;creative` | Switch the client-local game mode |
 
-Chat sends `channel_chat` and renders incoming `styled_chat` / plain `chat`
-frames (the server echoes your own lines back, so they are not duplicated
-locally). Local chat commands use a `;` prefix, e.g. `;save` and `;load`; `--world NAME`
+Chat sends `channel_chat` and renders every incoming chat shape (`styled_chat`,
+plain `chat`, `supporter_chat`, a server → client `channel_chat`) plus
+sender-less server lines (`join_leave`, `death_notice`). Global and friends
+lines are prefixed `[global]` / `[friends]`, and a sender standing in another
+realm is tagged with that realm (e.g. `(hall)`) when it differs from ours. The
+server echoes your own lines back, so they are not duplicated locally.
+
+**Only `;` is local; plain text and every `/command` go to the server.** A `;`
+prefix runs a local command (this client's command/hack extension); plain text
+and `/commands` are forwarded verbatim as a `channel_chat` message on the
+global channel. Local commands: `;help` `;commands` `;list` `;realm [name]` `;seed`
+`;pos` `;fly` `;kill` `;spawnpoint` `;tp <x> <y> <z> [yaw pitch]` (supports
+`~`) `;dim home|hall` `;home` `;clearchat` `;say [text]` `;pose
+[stand|sit|swim|crawl|ride]` and the `;sit ;swim ;crawl ;ride ;stand`
+shortcuts, plus `;inv` `;save [name]` `;load [name]` `;quit` `;clear`
+`;survival` `;creative`. `;list` prints the server roster as `Online (N): names`. `;clear`
+empties the local log and its file. Known official commands that this client
+cannot perform (`;give`, `;gamemode`, `;msg`, …) print a local "not available"
+line instead of being sent. `;realm` lists the current realm and the public
+dimension titles learned from `realms` / `dimension_directory` /
+`dimension_entries`; `;realm NAME` resolves a title (case-insensitive) or a
+`book-…` key and sends `join {"kind":"dimension","key":…}` on the live
+connection. `;dim hall` / `;home` do the same for home/hall. `--world NAME`
 loads at startup and autosaves on exit, while `;save`/`;load` default to the
-realm name (`hall` or `home`). Delivery follows the server's realm routing: in live probes a hall
-session heard every message, while a home session heard nothing from players
-chatting in the hall, so a private home world stays silent — `--hall` puts you
-among other players, where the public conversation is. Local commands run
-without sending: `;help ;pos ;seed ;fly ;spawn ;inv ;clear ;quit`; any other
-input (plain text or a `/command`) is forwarded to the server verbatim, so the
-server's own slash commands stay usable. History is kept in memory and
-appended to `chat_history.log` (root-level `*.log` files are gitignored), so the
-next launch starts with the previous conversation; wheel/PageUp/PageDown scroll
-it and Up/Down recall sent lines. `;clear` empties both the log and the file.
+realm name (`hall` or `home`).
+
+Every pose is sent to the server in the `pose_motion` u64, immediately on
+toggle: swimming sets the verified swimming bit, crawling sets the primary
+sneak flag, and sit/crawl/ride also set the 3-bit `pose_stage` field (1/2/3)
+that the official client uses for item-use stages. That stage mapping is this
+client's extension, not a captured official pose (the 1207 u64 has no
+sit/crawl/ride bit); the server relays `motion` verbatim. Remote `motions` from
+`poses_moving` are decoded back to poses and scale the capsule marker. Local
+poses also change eye height, collision height and movement speed (crawl/sit
+lower the body). See `src/pose.rs` and `PROTOCOL.md`.
+
+## Survival mode
+
+Pebble's wire protocol carries no health/hunger packets (the official client's
+survival/creative switch is a local game-mode injection, and the save profile's
+`health`/`mana` never leave the client here), so survival mode is entirely
+client-local. Start in it with `--survival` or switch at runtime with
+`;survival` / `;creative`. It works offline and online; state is session-local
+and resets on exit, and nothing is uploaded via `save_progress`.
+
+- **Health**: 20 HP shown as 10 heart segments. Fall damage starts after a
+  3-block fall (1 HP per block past 3; blocked while flying), lava deals
+  4 HP/s, drowning deals 2 HP/s after 10 s of breath, and health regenerates
+  slowly after 8 s without damage. Creative mode never takes damage.
+- **Death and respawn**: at 0 HP the player freezes and "You died — press R to
+  respawn" appears; `R`, `;kill` or `;spawn` respawn at the computed spawn
+  point with full health.
+- **Inventory counts**: breaking a block adds one of that block to a local
+  survival count (bedrock excepted); placing consumes one and refuses with
+  `out of <name>` when the count is zero. Survival starts with 16 dirt,
+  16 stone and 8 planks. Creative mode ignores counts.
+- **HUD**: heart segments, per-hotbar-slot counts, a `Name ×count` selected
+  label, and a mode/health line in the F3 debug overlay. Switching modes
+  restores full health and clears the death state.
+
+## Lua mods
+
+Drop `*.lua` files into `mods/` (or point `$PEBBLE_MODS` at another directory);
+they load at startup in sorted filename order, each in its own Lua state. A mod
+gets a small `pebble` API and an optional global `update(dt)` called every
+frame:
+
+```lua
+-- adds a local ;hello command (args is the text after the command word)
+pebble.command("hello", function(args)
+  pebble.chat("hello " .. args)   -- local chat only; never sent to the server
+end)
+
+function update(dt)
+  -- dt in seconds
+end
+```
+
+- `pebble.command(name, fn)` registers a `;command`. Built-in `;commands` take
+  precedence; `;help` lists loaded mod commands. Commands registered later
+  from `update` also work.
+- `pebble.chat(text)` appends a client-side line to the chat log (it is never
+  uploaded). `pebble.log(text)` prints to stdout.
+- `pebble.popup(spec[, callback])` opens a modal popup. `spec` has `title`,
+  `description`/`desc`, an `elements` array and optional `buttons`:
+  - `{ type = "text", id, label, value, placeholder }` text input (multiple
+    inputs use Tab or click to focus; Enter submits the first button)
+  - `{ type = "toggle", id, label, value }` on/off switch
+  - `{ type = "yesno", id, label, value }` Yes / No boolean selector
+  - `buttons` is an array of strings or `{ id, label }` tables; default `{ "OK" }`.
+  The callback receives `result.button` (button id, lowercased label, or
+  `"cancel"` on Esc) and `result.values.<id>` for each text/toggle/yesno
+  element. Multiple elements and popups can be combined/queued.
+- World API (local player coordinates, same as `;pos` / `;tp`):
+  - `pebble.get_position()` returns `{x=, y=, z=}` of the local player.
+  - `pebble.set_position(x, y, z)` teleports the local player there.
+  - `pebble.set_block(x, y, z, block)` queues an `edit_blocks` packet for the
+    coordinate. `block` is a palette id (`0..=57`), a block name such as
+    `"stone"` / `"oak_planks"` (case-insensitive), or `"air"` / `0` to clear.
+    Needs `--online` and an editable realm (the hall is read-only);
+    otherwise it errors in chat.
+  - `pebble.send_packet(json_string)` queues a raw JSON packet verbatim. The
+    string must be a JSON object with a string `"type"`; it needs `--online`.
+- Lua errors at load, in `update`, or in a command are reported in chat; a
+  repeated identical `update` error is shown once.
+- `mods/example.lua` adds `;hello [name]`, `;uptime`, `;ask` (popup demo),
+  `;where`, `;move`, `;block` and `;packet` (world API demos).
+
+Delivery still follows the server's realm routing: in live probes a hall session
+heard every message, while a home session heard nothing from players chatting in
+the hall. The client cannot request cross-realm delivery, so `--hall` puts you
+among other players where the public conversation is. History is kept in memory
+and appended to `chat_history.log` (root-level `*.log` files are gitignored), so
+the next launch starts with the previous conversation; wheel/PageUp/PageDown
+scroll it and Up/Down recall sent lines.
 
 The inventory panel (`E` or `;inv`) has two tabs:
 
@@ -150,9 +262,13 @@ pose. There is no avatar/outfit rendering yet.
 - `src/main.rs` — entry point; declares modules and calls `app::run()`.
 - `src/app.rs`, `src/cli.rs` — Bevy app assembly/setup, cursor helpers and CLI
   argument parsing.
-- `src/player.rs`, `src/world.rs`, `src/session.rs` — player state/movement,
-  voxel world config and saves, online session sync and remote markers.
-- `src/chat/` — chat log/history, `;` commands and chat UI.
+- `src/player.rs`, `src/pose.rs`, `src/world.rs`, `src/session.rs` — player
+  state/movement/poses, voxel world config and saves, online session sync and
+  remote markers.
+- `src/survival.rs` — client-local survival mode: `GameMode`, health/damage
+  rules (fall, lava, drowning, regeneration), death/respawn and per-block
+  survival counts.
+- `src/chat/` — chat log/history, local `;`/`/` commands and chat UI.
 - `src/ui/` — HUD, plus the inventory overlay split into creative, profile,
   drag and overlay modules.
 - `src/network/` — background network session: TLS handshake, worker thread,
@@ -165,7 +281,8 @@ pose. There is no avatar/outfit rendering yet.
   (`from_pebble_state` / `to_pebble_state`).
 - `src/live_test.rs` — `#[cfg(test)]` live protocol verification helpers.
 - `tools/` — texture generator, TLS capture proxy, log parsers.
-- `PROTOCOL.md` — verified wire-protocol reference (build `2026121207`).
+- `PROTOCOL.md` — verified wire-protocol reference (captures from build
+  `2026121207`; current server build `2026121602`).
 - `assets/` — generated texture array, UI icon strip and UI font.
 
 ## Pebble integration plan

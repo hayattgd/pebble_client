@@ -137,6 +137,25 @@ pub fn is_solid(id: BlockId) -> bool {
     def_of(id).solid
 }
 
+fn normalize_block_name(name: &str) -> String {
+    name.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|ch| if ch == '_' || ch == '-' { ' ' } else { ch })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Look up a palette block by display name, ignoring case and treating
+/// spaces/underscores/dashes as equivalent (`"oak_planks"` == `"Oak Planks"`).
+/// `"air"` maps to [`AIR`], so `;set_block x y z air` clears a cell.
+pub fn from_name(name: &str) -> Option<BlockId> {
+    let needle = normalize_block_name(name);
+    (0..BLOCK_COUNT as BlockId).find(|id| normalize_block_name(def_of(*id).name) == needle)
+}
+
 /// Convert an 8-bit sRGB channel to a linear float.
 #[allow(dead_code)]
 #[inline]

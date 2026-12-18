@@ -63,7 +63,7 @@ pub struct Container {
 /// The parts of `inventory` this client displays.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Inventory {
-    /// 36 saved slots; the first nine are the hotbar row.
+    /// Saved slots (36 in 1207, 45 in 1602); the first nine are the hotbar row.
     pub main: Vec<Stack>,
     /// Four equipped slots in head/chest/legs/feet order (`ITEMS.md` §3.3).
     pub armor: Vec<Stack>,

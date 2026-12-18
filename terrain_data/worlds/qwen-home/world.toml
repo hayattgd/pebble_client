@@ -1,0 +1,7 @@
+# Pebble terrain observations. Edit freely; the annotator merges into this.
+seed = 10320515551699904068
+terrain = 9
+# Wire coordinates: x,z = u16 with wrap, y = u8. Records store (x, z, y);
+# JSON positions are [x, y, z]. States are (index << 6) | (sub << 4) | var.
+coords = "wire"
+sources = []

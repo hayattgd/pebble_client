@@ -7,14 +7,17 @@ use crate::blocks;
 use crate::chat::Chat;
 use crate::chat::{CHAT_HISTORY_FILE, chat_input, update_chat_ui};
 use crate::cli::{parse_args, print_help};
+use crate::lua::{LuaMods, lua_world_sync};
 use crate::network::{self, JoinRealm, NetHandle, RealmBounds};
 use crate::player::{
     ClientState, Player, TargetBlock, hotbar_input, target_and_interact, update_player,
     update_target_outline,
 };
 use crate::session::{
-    Net, NetStatus, RemotePlayerVisuals, RemotePlayers, net_pose, net_sync, sync_remote_players,
+    Net, NetStatus, RealmDirectory, RemotePlayerVisuals, RemotePlayers, ServerRoster, net_pose,
+    net_sync, sync_remote_players,
 };
+use crate::survival::{GameMode, Survival, survival_update};
 use crate::terrain::Terrain;
 use crate::ui::hud::update_ui;
 use crate::ui::inventory::{
@@ -22,6 +25,7 @@ use crate::ui::inventory::{
     inventory_pointer_out, inventory_pointer_over, rebuild_inventory_grid,
     update_creative_hotbar_slots, update_drag_ghost, update_inventory_slots, update_inventory_ui,
 };
+use crate::ui::popup::{PopupUi, popup_system};
 use crate::world::{
     MainWorld, PendingWorldLoad, WorldSaveConfig, WorldSeed, apply_pending_world_load,
     autosave_world,
@@ -103,11 +107,20 @@ pub(crate) fn run() {
         format!("Pebble Client - {online_label} (seed {seed})")
     };
 
-    let chat = Chat::with_history(CHAT_HISTORY_FILE);
+    let mut chat = Chat::with_history(CHAT_HISTORY_FILE);
+    let mut lua_mods = LuaMods::load();
+    for line in lua_mods.drain_chat() {
+        chat.push_system(line);
+    }
     let world_save = WorldSaveConfig {
         default_name: if args.hall { "hall" } else { "home" }.to_owned(),
         autosave: args.world.clone(),
     };
+    let survival = Survival::new(if args.survival {
+        GameMode::Survival
+    } else {
+        GameMode::Creative
+    });
 
     App::new()
         .insert_resource(ClearColor(Color::srgb(0.55, 0.72, 0.92)))
@@ -126,11 +139,16 @@ pub(crate) fn run() {
         })
         .insert_resource(RemotePlayerVisuals::default())
         .insert_resource(NetStatus::default())
+        .insert_resource(RealmDirectory::default())
+        .insert_resource(ServerRoster::default())
         .insert_resource(WorldEdits::default())
+        .insert_resource(survival)
         .insert_resource(world_save)
         .insert_resource(PendingWorldLoad(args.world.clone()))
         .insert_resource(WorldSeed(seed))
         .insert_resource(chat)
+        .insert_non_send(lua_mods)
+        .insert_resource(PopupUi::default())
         .insert_resource(InventoryView::default())
         .add_plugins(
             DefaultPlugins
@@ -159,24 +177,33 @@ pub(crate) fn run() {
         .add_systems(
             Update,
             (
-                cursor_lock,
-                chat_input,
-                inventory_input,
-                update_player,
-                target_and_interact,
-                hotbar_input,
-                rebuild_inventory_grid,
-                update_inventory_slots,
-                update_creative_hotbar_slots,
-                update_target_outline,
-                apply_pending_world_load,
-                net_sync,
-                net_pose,
-                sync_remote_players,
-                update_ui,
-                update_chat_ui,
-                update_inventory_ui,
-                update_drag_ghost,
+                (
+                    cursor_lock,
+                    chat_input,
+                    popup_system,
+                    lua_world_sync,
+                    inventory_input,
+                    update_player,
+                    survival_update,
+                    target_and_interact,
+                    hotbar_input,
+                    rebuild_inventory_grid,
+                    update_inventory_slots,
+                    update_creative_hotbar_slots,
+                    update_target_outline,
+                    apply_pending_world_load,
+                )
+                    .chain(),
+                (
+                    net_sync,
+                    net_pose,
+                    sync_remote_players,
+                    update_ui,
+                    update_chat_ui,
+                    update_inventory_ui,
+                    update_drag_ghost,
+                )
+                    .chain(),
                 autosave_world,
             )
                 .chain(),
@@ -199,9 +226,10 @@ pub(crate) fn cursor_lock(
     mut state: ResMut<ClientState>,
     chat: Res<Chat>,
     view: Res<InventoryView>,
+    popup: Res<PopupUi>,
 ) {
     // While the chat composer is open, Esc/Enter belong to it.
-    if chat.open {
+    if chat.open || popup.is_open() {
         return;
     }
     // The inventory overlay needs a free cursor; clicking its slots must not
@@ -286,5 +314,6 @@ pub(crate) fn setup(
     crate::ui::hud::spawn(&mut commands, debug_font, label_font, slot_font, &icons);
     crate::chat::spawn_ui(&mut commands, chat_font, hint_font.clone());
     crate::ui::inventory::spawn_ui(&mut commands, header_font, hint_font, &icons);
+    crate::ui::popup::spawn_ui(&mut commands);
     crate::player::spawn_outline(&mut commands, &mut meshes, &mut materials);
 }

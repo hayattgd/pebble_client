@@ -2,6 +2,7 @@
 
 pub(crate) mod hud;
 pub(crate) mod inventory;
+pub(crate) mod popup;
 
 #[cfg(test)]
 mod tests {
@@ -15,6 +16,7 @@ mod tests {
     use crate::chat::{Chat, update_chat_ui};
     use crate::player::{ClientState, Player, TargetBlock};
     use crate::session::{Net, NetStatus, RemotePlayers};
+    use crate::survival::Survival;
 
     /// Regression: `update_inventory_ui` used two mutable `Text` queries with
     /// non-disjoint filters, which panics with B0001 when the app initializes.
@@ -29,6 +31,7 @@ mod tests {
             .insert_resource(Player::new(Vec3::ZERO))
             .insert_resource(TargetBlock::default())
             .insert_resource(RemotePlayers::default())
+            .insert_resource(Survival::default())
             .insert_resource(Time::<()>::default())
             .add_systems(
                 Update,

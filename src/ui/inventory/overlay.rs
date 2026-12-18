@@ -7,6 +7,7 @@ use crate::chat::Chat;
 use crate::network::NetCommand;
 use crate::player::{ClientState, HOTBAR_DEFAULT};
 use crate::session::Net;
+use crate::ui::popup::PopupUi;
 
 use super::creative::spawn_creative_panel;
 use super::drag::{DragGhost, DragGhostIcon};
@@ -29,11 +30,12 @@ pub(crate) fn inventory_input(
     keys: Res<ButtonInput<KeyCode>>,
     chat: Res<Chat>,
     net: Res<Net>,
+    popup: Res<PopupUi>,
     mut view: ResMut<InventoryView>,
     mut state: ResMut<ClientState>,
     mut cursors: Query<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
-    if chat.open {
+    if chat.open || popup.is_open() {
         return;
     }
     if keys.just_pressed(KeyCode::KeyE) {
@@ -109,6 +111,15 @@ pub(crate) fn rebuild_inventory_grid(
                 }
                 InventoryTab::Profile => match &inventory {
                     Some(inventory) => spawn_profile_panel(panel, inventory, &label_font, &slot_font),
+                    None if view.profile_empty => {
+                        panel.spawn((
+                            Text::new(
+                                "the server returned the empty progress sentinel — this account has no saved profile or inventory yet (new account); ;inv re-requests it",
+                            ),
+                            label_font.clone(),
+                            TextColor(Color::srgba(0.9, 0.85, 0.7, 0.9)),
+                        ));
+                    }
                     None => {
                         panel.spawn((
                             Text::new(
@@ -224,6 +235,9 @@ pub(crate) fn update_inventory_ui(
                     inventory.next_id,
                     inventory.selected + 1
                 ),
+                None if view.profile_empty => {
+                    "inventory · profile · empty progress (new account) · E closes".to_string()
+                }
                 None => "inventory · profile · E closes".to_string(),
             },
         };
@@ -262,6 +276,10 @@ pub(crate) fn update_inventory_ui(
                         "hover a slot for details | click to pin | item hotbar above main"
                             .to_string()
                     }
+                }
+                None if view.profile_empty => {
+                    "the server returned the empty progress sentinel (new account): no saved inventory yet; ;inv re-requests it."
+                        .to_string()
                 }
                 None => {
                     if net.0.is_some() {

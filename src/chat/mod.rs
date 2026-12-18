@@ -1,8 +1,9 @@
-//! Chat log, composer, local `;` commands and chat UI.
+//! Chat log, composer, local commands and chat UI.
 //!
 //! The log is bounded and optionally persisted to `chat_history.log`; the
 //! composer supports wheel/PageUp scrolling and Up/Down recall. Local commands
-//! use a `;` prefix so `/` remains available for server-side commands.
+//! use a `;` prefix (this client's command/hack extension); plain text and
+//! every `/command` are forwarded to the server as `channel_chat`.
 
 mod commands;
 #[cfg(test)]
@@ -23,24 +24,59 @@ pub(crate) const CHAT_SENT_CAPACITY: usize = 100;
 /// Root-level `.log` files are gitignored, so this never lands in the repo.
 pub(crate) const CHAT_HISTORY_FILE: &str = "chat_history.log";
 
-/// One line in the chat log (`styled_chat` or plain `chat`). `from` is empty
-/// for local system messages such as command replies.
+/// Which audience a received line belongs to (`channel_chat.global` /
+/// `.friends`). Sender-less notices are [`ChatChannel::System`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ChatChannel {
+    /// Same-realm chat; no prefix.
+    #[default]
+    World,
+    /// Server-wide channel (`global: true`), which can carry other realms.
+    Global,
+    /// Friends-only channel.
+    Friends,
+    /// Local system line or server notice.
+    System,
+}
+
+impl ChatChannel {
+    /// Prefix rendered before the sender name; world/system lines have none.
+    fn prefix(self) -> &'static str {
+        match self {
+            ChatChannel::World | ChatChannel::System => "",
+            ChatChannel::Global => "[global] ",
+            ChatChannel::Friends => "[friends] ",
+        }
+    }
+}
+
+/// One line in the chat log (`styled_chat`, plain `chat`, a server notice or a
+/// local command reply). `from` is empty for system messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ChatLine {
     pub(crate) from: String,
     pub(crate) text: String,
-    pub(crate) global: bool,
+    pub(crate) channel: ChatChannel,
+    /// `from.realm.kind` when the sender stood somewhere else, e.g. `hall`.
+    pub(crate) realm: Option<String>,
 }
 
 impl ChatLine {
     pub(crate) fn render(&self) -> String {
         if self.from.is_empty() {
-            self.text.clone()
-        } else if self.global {
-            format!("[g] {}: {}", self.from, self.text)
-        } else {
-            format!("{}: {}", self.from, self.text)
+            return self.text.clone();
         }
+        let realm = self
+            .realm
+            .as_ref()
+            .map(|realm| format!(" ({realm})"))
+            .unwrap_or_default();
+        format!(
+            "{}{}{realm}: {}",
+            self.channel.prefix(),
+            self.from,
+            self.text
+        )
     }
 }
 
@@ -93,7 +129,8 @@ impl Chat {
                 chat.log.push(ChatLine {
                     from: String::new(),
                     text: line.to_owned(),
-                    global: false,
+                    channel: ChatChannel::System,
+                    realm: None,
                 });
             }
             let overflow = chat.log.len().saturating_sub(CHAT_HISTORY_CAPACITY);
@@ -121,7 +158,8 @@ impl Chat {
         self.push(ChatLine {
             from: String::new(),
             text: text.into(),
-            global: false,
+            channel: ChatChannel::System,
+            realm: None,
         });
     }
 

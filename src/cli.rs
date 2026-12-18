@@ -8,6 +8,7 @@ pub(crate) struct Args {
     pub(crate) world_size: i32,
     pub(crate) hall: bool,
     pub(crate) world: Option<String>,
+    pub(crate) survival: bool,
     pub(crate) show_help: bool,
 }
 
@@ -22,6 +23,7 @@ pub(crate) fn parse_args() -> Args {
     let mut world_size = network::DEFAULT_WORLD_SIZE;
     let mut hall = false;
     let mut world = None;
+    let mut survival = false;
     let mut show_help = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -36,6 +38,7 @@ pub(crate) fn parse_args() -> Args {
             }
             "--online" | "-o" => online = true,
             "--hall" => hall = true,
+            "--survival" => survival = true,
             "--world" => {
                 if let Some(value) = args.next() {
                     if let Err(err) = world_save::sanitize_name(&value) {
@@ -76,6 +79,7 @@ pub(crate) fn parse_args() -> Args {
         world_size,
         hall,
         world,
+        survival,
         show_help,
     }
 }
@@ -83,7 +87,7 @@ pub(crate) fn parse_args() -> Args {
 pub(crate) fn print_help() {
     println!(
         "pebble-client (Bevy + bevy_voxel_world)\n\n\
-         USAGE:\n    pebble-client [--seed N] [--online] [--name NAME] [--world-size N] [--hall] [--world NAME]\n\n\
+         USAGE:\n    pebble-client [--seed N] [--online] [--name NAME] [--world-size N] [--hall] [--world NAME] [--survival]\n\n\
          OPTIONS:\n\
              --seed N        offline world seed (default: time-derived)\n\
              --online, -o    join the official server at pebbleworlds.com\n\
@@ -94,7 +98,10 @@ pub(crate) fn print_help() {
                              Chat is realm-local, and the hall is where the\n\
                              public conversation happens\n\
              --world NAME    load saves/NAME.json at startup and save your\n\
-                             local edits back on exit (hall or home overlay)\n\n\
+                             local edits back on exit (hall or home overlay)\n\
+             --survival      start in client-local survival mode (health,\n\
+                             fall/lava/drowning damage, block counts);\n\
+                             ;creative and ;survival switch at runtime\n\n\
          CONTROLS:\n\
              Mouse           look (cursor is locked on launch)\n\
              WASD            move\n\
@@ -105,6 +112,7 @@ pub(crate) fn print_help() {
              Left click      break block\n\
              Right click     place selected block\n\
              1-9 / wheel     select hotbar block ([ / ] cycle the block)\n\
+             Z / X / G / K   toggle sit / swim / crawl / ride pose (Space stands)\n\
              T or ;          open chat (Enter sends, Esc closes)\n\
              wheel/PgUp/PgDn scroll the chat history while chat is open\n\
              Up/Down         recall previously sent chat lines\n\
@@ -112,9 +120,14 @@ pub(crate) fn print_help() {
              F3              toggle debug overlay\n\
              Esc             release cursor (click to recapture)\n\
              R               respawn at the computed spawn point\n\n\
-         CHAT COMMANDS (typed in chat, prefixed with ';'):\n\
-             ;help ;pos ;seed ;fly ;spawn ;inv ;clear ;save ;load ;quit\n\
-             Text and /commands are forwarded to the server.\n\n\
+         CHAT COMMANDS (typed in chat, prefix ;):\n\
+             ;help ;commands ;list ;realm [name] ;pose [stand|sit|swim|crawl|ride]\n\
+             ;sit ;swim ;crawl ;ride ;stand ;pos ;seed ;fly ;kill ;spawnpoint\n\
+             ;tp <x> <y> <z> [yaw pitch]  ;dim home|hall\n\
+             ;clearchat ;say [text] ;inv ;save [name] ;load [name] ;quit\n\
+             ;survival ;creative  switch client-local game mode\n\
+             ;realm NAME joins the dimension with that title or book-key.\n\
+             Plain text and every /command are sent as global channel_chat.\n\n\
          Online mode reads the 64-hex reconnect token from ./reconnect_token\n\
          (or $PEBBLE_RECONNECT) and applies the server's edit overlay on top\n\
          of the approximated terrain. Chat travels as `channel_chat`; incoming\n\

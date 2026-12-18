@@ -3,9 +3,10 @@ use std::collections::HashMap;
 use bevy::prelude::*;
 use bevy_voxel_world::prelude::*;
 
-use crate::chat::{Chat, ChatLine};
+use crate::chat::{Chat, ChatChannel, ChatLine};
 use crate::network::{self, NetCommand, NetEvent, NetHandle};
 use crate::player::Player;
+use crate::pose::{self, Pose};
 use crate::ui::inventory::InventoryView;
 use crate::world::{MainWorld, apply_wire_state};
 
@@ -17,6 +18,9 @@ pub(crate) struct NetStatus {
     pub(crate) message: String,
     /// `joined.editable`: false in the hall, where edits are local-only.
     pub(crate) editable: bool,
+    /// `joined.realm.kind` of the realm we are in, used to tag chat from other
+    /// realms (or `None` while offline/unknown).
+    pub(crate) realm: Option<String>,
 }
 
 impl Default for NetStatus {
@@ -26,6 +30,7 @@ impl Default for NetStatus {
             revision: None,
             message: String::new(),
             editable: true,
+            realm: None,
         }
     }
 }
@@ -34,6 +39,67 @@ impl Default for NetStatus {
 /// option is `None` in offline mode.
 #[derive(Resource)]
 pub(crate) struct Net(pub(crate) Option<NetHandle>);
+
+/// Every player connected to the server, from the latest `roster` packet.
+#[derive(Resource, Default)]
+pub(crate) struct ServerRoster {
+    pub(crate) players: Vec<network::RosterPlayer>,
+}
+
+/// Dimension directory learned from `realms` / `dimension_directory` /
+/// `dimension_entries`, plus the current realm identity for `;realm`.
+#[derive(Resource, Default)]
+pub(crate) struct RealmDirectory {
+    pub(crate) entries: Vec<network::RealmEntry>,
+    pub(crate) current_kind: Option<String>,
+    pub(crate) current_key: Option<String>,
+}
+
+impl RealmDirectory {
+    /// Insert new entries, updating the title of entries already known.
+    pub(crate) fn merge(&mut self, entries: &[network::RealmEntry]) {
+        for entry in entries {
+            match self.entries.iter_mut().find(|known| known.key == entry.key) {
+                Some(known) => {
+                    if !entry.title.is_empty() && entry.title != entry.key {
+                        known.title = entry.title.clone();
+                    }
+                }
+                None => self.entries.push(entry.clone()),
+            }
+        }
+    }
+
+    /// Resolve a `/realm` argument by key or case-insensitive title.
+    pub(crate) fn resolve(&self, name: &str) -> Option<&network::RealmEntry> {
+        let needle = name.trim();
+        self.entries
+            .iter()
+            .find(|entry| entry.key.eq_ignore_ascii_case(needle))
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .find(|entry| entry.title.eq_ignore_ascii_case(needle))
+            })
+    }
+
+    pub(crate) fn current_label(&self) -> String {
+        match (&self.current_kind, &self.current_key) {
+            (Some(kind), Some(key)) if kind == "dimension" => {
+                let title = self
+                    .entries
+                    .iter()
+                    .find(|entry| &entry.key == key)
+                    .map(|entry| entry.title.as_str())
+                    .unwrap_or(key.as_str());
+                format!("dimension {title} ({key})")
+            }
+            (Some(kind), Some(key)) if kind == "home" => format!("home {key}"),
+            (Some(kind), _) => kind.clone(),
+            (None, _) => "offline".to_owned(),
+        }
+    }
+}
 
 /// Capsule marker for another player seen in the joined realm.
 #[derive(Component)]
@@ -47,6 +113,8 @@ pub(crate) struct RemotePlayerState {
     /// Local feet position (same space as [`Player::position`]).
     pub(crate) position: [f32; 3],
     pub(crate) yaw: f32,
+    /// Pose decoded from the relayed `motion` u64.
+    pub(crate) pose: Pose,
     /// `Time::elapsed_secs_f64` of the last `poses` frame carrying this id.
     pub(crate) last_seen: f64,
 }
@@ -74,6 +142,7 @@ pub(crate) fn remember_poses(remote: &mut RemotePlayers, poses: &[network::Playe
             RemotePlayerState {
                 position: pose.position,
                 yaw: pose.yaw,
+                pose: Pose::from_motion(pose.motion.unwrap_or(0)),
                 last_seen: now,
             },
         );
@@ -126,6 +195,8 @@ pub(crate) fn net_sync(
     mut chat: ResMut<Chat>,
     mut view: ResMut<InventoryView>,
     mut remote: ResMut<RemotePlayers>,
+    mut directory: ResMut<RealmDirectory>,
+    mut roster: ResMut<ServerRoster>,
     mut pending: Local<Vec<NetEvent>>,
     mut exit: MessageReader<AppExit>,
 ) {
@@ -142,11 +213,19 @@ pub(crate) fn net_sync(
                 terrain,
                 revision,
                 editable,
+                realm,
+                realm_key,
             } => {
                 status.connected = true;
                 status.editable = editable;
                 status.revision = Some(revision);
-                status.message = format!("joined realm (terrain {terrain}, editable {editable})");
+                status.realm = realm.clone();
+                directory.current_kind = realm.clone();
+                directory.current_key = realm_key;
+                // Poses from the previous realm are stale after a realm switch.
+                remote.players.clear();
+                let realm = realm.unwrap_or_else(|| "?".to_owned());
+                status.message = format!("joined {realm} (terrain {terrain}, editable {editable})");
             }
             NetEvent::Snapshot {
                 revision,
@@ -158,7 +237,11 @@ pub(crate) fn net_sync(
                     apply_wire_state(&mut world, *position, *state);
                 }
                 status.revision = Some(revision);
-                status.message = if complete {
+                status.message = if complete && count == 0 {
+                    format!(
+                        "snapshot: no server edits (revision {revision}); terrain is generated locally"
+                    )
+                } else if complete {
                     format!("snapshot: {count} edited cells")
                 } else {
                     format!("snapshot page incomplete: {count} cells so far")
@@ -171,14 +254,35 @@ pub(crate) fn net_sync(
                 status.revision = Some(revision);
             }
             NetEvent::Chat(message) => {
+                let channel = if message.friends {
+                    ChatChannel::Friends
+                } else if message.global {
+                    ChatChannel::Global
+                } else {
+                    ChatChannel::World
+                };
+                // Only tag the sender's realm when it is not ours: the server
+                // delivers same-realm lines constantly, and tagging those
+                // would be noise.
+                let realm = message
+                    .realm
+                    .filter(|realm| Some(realm) != status.realm.as_ref());
                 chat.push(ChatLine {
                     from: message.from_name,
                     text: message.text,
-                    global: message.global,
+                    channel,
+                    realm,
                 });
             }
+            NetEvent::Notice(text) => chat.push_system(text),
             NetEvent::Poses(poses) => {
                 remember_poses(&mut remote, &poses, time.elapsed_secs_f64());
+            }
+            NetEvent::RealmDirectory(entries) => {
+                directory.merge(&entries);
+            }
+            NetEvent::Roster(players) => {
+                roster.players = players;
             }
             NetEvent::NameStyles(styles) => {
                 if !styles.is_empty() {
@@ -188,10 +292,20 @@ pub(crate) fn net_sync(
             NetEvent::Inventory(inventory) => {
                 let selected = inventory.selected;
                 view.inventory = Some(inventory);
+                view.profile_empty = false;
                 view.selected = None;
                 view.hovered = None;
                 view.held = Some(selected.min(8));
                 view.dirty = true;
+            }
+            NetEvent::InventoryEmpty => {
+                view.inventory = None;
+                view.profile_empty = true;
+                view.selected = None;
+                view.hovered = None;
+                view.held = None;
+                view.dirty = true;
+                println!("pebble_client: progress: empty sentinel (new account)");
             }
             NetEvent::Error(message) => {
                 status.message = format!("server: {message}");
@@ -217,18 +331,32 @@ pub(crate) fn net_pose(
     net: Res<Net>,
     time: Res<Time>,
     mut accumulator: Local<f32>,
+    mut last_pose: Local<Option<Pose>>,
 ) {
     let Some(handle) = &net.0 else {
         return;
     };
     *accumulator += time.delta_secs();
-    if *accumulator < 0.1 {
+    // A pose toggle is a state change, not movement: send it on the next frame
+    // instead of waiting for the 10 Hz tick, so sit/crawl/ride reach the
+    // server immediately.
+    let pose_changed = *last_pose != Some(player.pose);
+    if !pose_changed && *accumulator < 0.1 {
         return;
     }
     *accumulator = 0.0;
+    *last_pose = Some(player.pose);
+    let motion = pose::pack_motion(
+        player.pose,
+        player.pitch,
+        player.fly,
+        player.on_ground,
+        time.elapsed_secs_f64() * 1000.0,
+    );
     handle.send(NetCommand::Pose {
         position: [player.position.x, player.position.y, player.position.z],
         yaw: player.yaw,
+        motion,
     });
 }
 
@@ -256,8 +384,10 @@ pub(crate) fn sync_remote_players(
     for (entity, marker, mut transform) in &mut markers {
         match live.get(marker.id.as_str()) {
             Some(state) => {
-                transform.translation = remote_capsule_center(state.position);
+                let scale = state.pose.body_scale();
+                transform.translation = remote_capsule_center_scaled(state.position, scale);
                 transform.rotation = Quat::from_rotation_y(state.yaw);
+                transform.scale = Vec3::new(1.0, scale, 1.0);
                 tracked.push(marker.id.as_str());
             }
             None => commands.entity(entity).despawn(),
@@ -283,12 +413,14 @@ pub(crate) fn sync_remote_players(
                 handle
             }
         };
+        let scale = state.pose.body_scale();
         commands.spawn((
             RemotePlayerMarker { id: id.to_owned() },
             Mesh3d(mesh.clone()),
             MeshMaterial3d(material),
-            Transform::from_translation(remote_capsule_center(state.position))
-                .with_rotation(Quat::from_rotation_y(state.yaw)),
+            Transform::from_translation(remote_capsule_center_scaled(state.position, scale))
+                .with_rotation(Quat::from_rotation_y(state.yaw))
+                .with_scale(Vec3::new(1.0, scale, 1.0)),
         ));
     }
 }
@@ -307,9 +439,15 @@ pub(crate) fn live_remote_players(
 
 /// Feet position → capsule centre (the capsule stands on the feet position).
 pub(crate) fn remote_capsule_center(position: [f32; 3]) -> Vec3 {
+    remote_capsule_center_scaled(position, 1.0)
+}
+
+/// Feet position → capsule centre for a vertically scaled capsule, keeping the
+/// bottom at the feet position.
+pub(crate) fn remote_capsule_center_scaled(position: [f32; 3], y_scale: f32) -> Vec3 {
     Vec3::new(
         position[0],
-        position[1] + REMOTE_CAPSULE_CENTER,
+        position[1] + REMOTE_CAPSULE_CENTER * y_scale,
         position[2],
     )
 }
@@ -323,6 +461,7 @@ mod remote_player_tests {
             id: id.to_owned(),
             position,
             yaw: 0.0,
+            motion: Some(crate::pose::pack_motion(Pose::Stand, 0.0, false, true, 0.0)),
         }
     }
 
@@ -401,6 +540,7 @@ mod remote_player_tests {
                 RemotePlayerState {
                     position: [3.0, 65.0, 4.0],
                     yaw: 0.5,
+                    pose: Pose::Stand,
                     last_seen: now,
                 },
             );
@@ -437,5 +577,37 @@ mod remote_player_tests {
         assert!((center.z - 2.0).abs() < 1e-6);
         assert!((center.y - (65.0 + REMOTE_CAPSULE_CENTER)).abs() < 1e-3);
         assert!((center.y - 65.9).abs() < 1e-3);
+
+        // A lowered pose keeps the capsule's feet on the ground.
+        let crouched = remote_capsule_center_scaled([1.0, 65.0, 2.0], Pose::Crawl.body_scale());
+        assert!(
+            (crouched.y - (65.0 + REMOTE_CAPSULE_CENTER * Pose::Crawl.body_scale())).abs() < 1e-3
+        );
+    }
+
+    #[test]
+    fn decodes_pose_motions_for_remote_players() {
+        let mut remote = RemotePlayers::default();
+        let motions = [
+            crate::pose::pack_motion(Pose::Sit, 0.0, false, true, 0.0),
+            crate::pose::pack_motion(Pose::Crawl, 0.0, false, true, 0.0),
+            crate::pose::pack_motion(Pose::Ride, 0.0, false, true, 0.0),
+            crate::pose::pack_motion(Pose::Swim, 0.0, false, true, 0.0),
+        ];
+        let poses: Vec<network::PlayerPose> = motions
+            .iter()
+            .enumerate()
+            .map(|(index, motion)| network::PlayerPose {
+                id: format!("p{index}"),
+                position: [0.0, 65.0, 0.0],
+                yaw: 0.0,
+                motion: Some(*motion),
+            })
+            .collect();
+        remember_poses(&mut remote, &poses, 1.0);
+        assert_eq!(remote.players["p0"].pose, Pose::Sit);
+        assert_eq!(remote.players["p1"].pose, Pose::Crawl);
+        assert_eq!(remote.players["p2"].pose, Pose::Ride);
+        assert_eq!(remote.players["p3"].pose, Pose::Swim);
     }
 }

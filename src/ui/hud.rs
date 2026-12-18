@@ -4,6 +4,7 @@ use crate::blocks;
 use crate::chat::Chat;
 use crate::player::{ClientState, HOTBAR_DEFAULT, Player, TargetBlock};
 use crate::session::{NetStatus, RemotePlayers, live_remote_players};
+use crate::survival::{GameMode, MAX_HEALTH, Survival};
 use crate::ui::inventory::{HotbarIcon, IconAtlas, InventoryView, icon_index};
 
 #[derive(Component)]
@@ -12,6 +13,16 @@ pub(crate) struct DebugText;
 pub(crate) struct SelectedLabel;
 #[derive(Component)]
 pub(crate) struct HotbarSlot(pub(crate) usize);
+/// Block count shown in the corner of a hotbar slot in survival mode.
+#[derive(Component)]
+pub(crate) struct HotbarCount(pub(crate) usize);
+#[derive(Component)]
+pub(crate) struct HealthBar;
+#[derive(Component)]
+pub(crate) struct HealthSegment(pub(crate) usize);
+#[derive(Component)]
+pub(crate) struct DeathScreen;
+
 pub(crate) fn update_ui(
     player: Res<Player>,
     state: Res<ClientState>,
@@ -20,16 +31,41 @@ pub(crate) fn update_ui(
     status: Res<NetStatus>,
     remote: Res<RemotePlayers>,
     view: Res<InventoryView>,
-    mut debug_text: Query<&mut Text, With<DebugText>>,
-    mut selected_label: Query<&mut Text, (With<SelectedLabel>, Without<DebugText>)>,
+    survival: Res<Survival>,
+    mut debug_text: Query<
+        &mut Text,
+        (
+            With<DebugText>,
+            Without<SelectedLabel>,
+            Without<HotbarCount>,
+        ),
+    >,
+    mut selected_label: Query<
+        &mut Text,
+        (
+            With<SelectedLabel>,
+            Without<DebugText>,
+            Without<HotbarCount>,
+        ),
+    >,
+    mut counts: Query<(&HotbarCount, &mut Text), (Without<DebugText>, Without<SelectedLabel>)>,
     mut slots: Query<(&HotbarSlot, &mut BorderColor)>,
     mut icons: Query<(&HotbarIcon, &mut ImageNode)>,
+    mut health_bar: Query<&mut Node, (With<HealthBar>, Without<DeathScreen>)>,
+    mut death_screen: Query<&mut Node, (With<DeathScreen>, Without<HealthBar>)>,
+    mut segments: Query<(&HealthSegment, &mut BackgroundColor)>,
 ) {
     let selected_block = state.hotbar[state.selected];
     let selected_name = blocks::def_of(selected_block).name;
+    let survival_mode = survival.mode == GameMode::Survival;
+    let selected_count = survival.count(selected_block);
 
     if let Ok(mut text) = selected_label.single_mut() {
-        text.0 = selected_name.to_string();
+        text.0 = if survival_mode {
+            format!("{selected_name} ×{selected_count}")
+        } else {
+            selected_name.to_string()
+        };
     }
 
     if let Ok(mut text) = debug_text.single_mut() {
@@ -53,6 +89,7 @@ pub(crate) fn update_ui(
                 "Pebble Client (Bevy voxel milestone)\n\
                  {fps:5.1} fps | {mode} | eye {:.1}, {:.1}, {:.1}\n\
                  feet {:.1}, {:.1}, {:.1}\n\
+                 game mode {} | health {:.0}/{:.0}\n\
                  remote players {}\n\
                  target {target}\n\
                  selected {} ({})\n\
@@ -68,6 +105,9 @@ pub(crate) fn update_ui(
                 player.position.x,
                 player.position.y,
                 player.position.z,
+                survival.mode.label(),
+                survival.health,
+                MAX_HEALTH,
                 live_remote_players(&remote, time.elapsed_secs_f64()).count(),
                 state.selected + 1,
                 selected_name,
@@ -100,6 +140,41 @@ pub(crate) fn update_ui(
             atlas.index = icon_index(state.hotbar[icon.0]);
         }
     }
+
+    for (count, mut text) in &mut counts {
+        text.0 = if survival_mode {
+            survival.count(state.hotbar[count.0]).to_string()
+        } else {
+            String::new()
+        };
+    }
+
+    if let Ok(mut node) = health_bar.single_mut() {
+        node.display = if survival_mode {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+    for (segment, mut background) in &mut segments {
+        let full = (segment.0 as f32 + 1.0) * 2.0;
+        let half = full - 1.0;
+        let color = if survival.health >= full {
+            Color::srgb(0.85, 0.12, 0.14)
+        } else if survival.health >= half {
+            Color::srgb(0.45, 0.07, 0.09)
+        } else {
+            Color::srgba(0.10, 0.05, 0.06, 0.85)
+        };
+        *background = BackgroundColor(color);
+    }
+    if let Ok(mut node) = death_screen.single_mut() {
+        node.display = if survival.dead {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
 }
 
 pub(crate) fn spawn(
@@ -109,6 +184,7 @@ pub(crate) fn spawn(
     slot_font: TextFont,
     icons: &IconAtlas,
 ) {
+    let death_font = label_font.clone().with_font_size(28.0);
     commands
         .spawn(Node {
             position_type: PositionType::Absolute,
@@ -161,6 +237,58 @@ pub(crate) fn spawn(
                 },
                 DebugText,
             ));
+
+            // Death notice (hidden until health reaches zero).
+            parent
+                .spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Px(0.0),
+                        top: Val::Percent(32.0),
+                        width: Val::Percent(100.0),
+                        display: Display::None,
+                        justify_content: JustifyContent::Center,
+                        ..default()
+                    },
+                    DeathScreen,
+                ))
+                .with_children(|screen| {
+                    screen.spawn((
+                        Text::new("You died — press R to respawn"),
+                        death_font,
+                        TextColor(Color::srgb(1.0, 0.35, 0.3)),
+                        TextShadow::default(),
+                    ));
+                });
+        });
+
+    // Health hearts (survival only; 10 segments of 2 HP each).
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(12.0),
+                bottom: Val::Px(84.0),
+                display: Display::None,
+                column_gap: Val::Px(3.0),
+                ..default()
+            },
+            HealthBar,
+        ))
+        .with_children(|bar| {
+            for index in 0..10 {
+                bar.spawn((
+                    Node {
+                        width: Val::Px(16.0),
+                        height: Val::Px(16.0),
+                        border: UiRect::all(Val::Px(1.0)),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgb(0.85, 0.12, 0.14)),
+                    BorderColor::all(Color::srgba(0.0, 0.0, 0.0, 0.8)),
+                    HealthSegment(index),
+                ));
+            }
         });
 
     commands
@@ -241,6 +369,23 @@ pub(crate) fn spawn(
                                 top: Val::Px(0.0),
                                 ..default()
                             },
+                            Pickable::IGNORE,
+                        ));
+                        slot.spawn((
+                            Text::new(""),
+                            slot_font.clone(),
+                            TextColor(Color::srgba(1.0, 1.0, 1.0, 0.95)),
+                            TextShadow {
+                                offset: Vec2::splat(1.0),
+                                color: Color::srgba(0.0, 0.0, 0.0, 0.9),
+                            },
+                            Node {
+                                position_type: PositionType::Absolute,
+                                right: Val::Px(3.0),
+                                bottom: Val::Px(0.0),
+                                ..default()
+                            },
+                            HotbarCount(index),
                             Pickable::IGNORE,
                         ));
                     });

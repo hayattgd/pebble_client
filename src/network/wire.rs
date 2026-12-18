@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::protocol::cells;
 
-use super::{ChatMessage, NetEvent, PlayerPose, RealmBounds};
+use super::{ChatMessage, NetEvent, PlayerPose, RealmBounds, RealmEntry, RosterPlayer};
 
 /// Build the `edit_blocks` packet from **wire** coordinates
 /// (shape regression-tested against capture).
@@ -19,14 +19,15 @@ pub fn edit_packet(realm: &Value, position: [i32; 3], state: u16) -> Value {
 }
 
 /// Build the `pose_motion` packet from **wire** coordinates.
-pub fn pose_packet(position: [f32; 3], yaw: f32) -> Value {
+///
+/// `motion` is the packed 2026121207 u64 described in [`crate::pose`]; the
+/// server relays it verbatim (it never validated it in captures).
+pub fn pose_packet(position: [f32; 3], yaw: f32, motion: u64) -> Value {
     json!({
         "type": "pose_motion",
         "position": position,
         "yaw": yaw,
-        // `motion` is a u64 whose semantics are not reversed; the server has
-        // never validated it in captures, so we send 0.
-        "motion": 0,
+        "motion": motion,
     })
 }
 
@@ -50,6 +51,19 @@ pub fn chat_packet(text: &str, look: u64) -> Value {
     })
 }
 
+/// Outcome of feeding one `progress` page to [`ProgressBuffer`].
+pub(crate) enum ProgressOutcome {
+    /// More pages are needed before the profile can be decoded.
+    Pending,
+    /// The server sent the empty-progress sentinel (`index: 0, total: 0,
+    /// data: ""`): a new account with no saved profile yet. The official
+    /// client logs `Progress: empty sentinel (new account)` and keeps no
+    /// profile.
+    Empty,
+    /// The last page arrived and the gzip stream decoded (or failed to).
+    Complete(Result<Value, String>),
+}
+
 /// Accumulates `progress` pages until the whole gzip stream is present.
 ///
 /// Pages are base64 slices of one gzip stream and arrive in `index` order, but
@@ -62,22 +76,33 @@ pub(crate) struct ProgressBuffer {
 
 impl ProgressBuffer {
     /// Feed one `progress` packet; returns the decoded profile once the last
-    /// missing page has arrived.
-    pub(crate) fn push(&mut self, packet: &Value) -> Option<Result<Value, String>> {
-        let index = packet["index"].as_u64()?;
-        let total = packet["total"].as_u64()?;
-        let data = packet["data"].as_str()?;
+    /// missing page has arrived, or [`ProgressOutcome::Empty`] for the
+    /// `total: 0` sentinel.
+    pub(crate) fn push(&mut self, packet: &Value) -> ProgressOutcome {
+        let (Some(index), Some(total), Some(data)) = (
+            packet["index"].as_u64(),
+            packet["total"].as_u64(),
+            packet["data"].as_str(),
+        ) else {
+            return ProgressOutcome::Pending;
+        };
+
+        if total == 0 {
+            // No pages follow a sentinel; drop any stale partial pages from
+            // an earlier request.
+            self.pages.clear();
+            return ProgressOutcome::Empty;
+        }
 
         self.pages.insert(index, data.to_owned());
-        if total == 0 || self.pages.len() as u64 != total {
-            return None;
-        }
-        if (0..total).any(|index| !self.pages.contains_key(&index)) {
-            return None;
+        if self.pages.len() as u64 != total
+            || (0..total).any(|index| !self.pages.contains_key(&index))
+        {
+            return ProgressOutcome::Pending;
         }
 
         let pages = std::mem::take(&mut self.pages);
-        Some(decode_profile(&pages))
+        ProgressOutcome::Complete(decode_profile(&pages))
     }
 }
 
@@ -107,7 +132,52 @@ pub(crate) fn translate(packet: &Value, bounds: RealmBounds) -> Option<NetEvent>
             terrain: packet["terrain"].as_u64().unwrap_or(0),
             revision: packet["revision"].as_u64()?,
             editable: packet["editable"].as_bool().unwrap_or(false),
+            realm: realm_kind(&packet["realm"]),
+            realm_key: realm_key(&packet["realm"]),
         }),
+        "roster" => {
+            let players = packet["players"]
+                .as_array()?
+                .iter()
+                .filter_map(|player| {
+                    Some(RosterPlayer {
+                        id: player["id"].as_str()?.to_owned(),
+                        name: player["name"].as_str()?.to_owned(),
+                        realm: realm_kind(&player["realm"]),
+                        realm_key: realm_key(&player["realm"]),
+                    })
+                })
+                .collect::<Vec<_>>();
+            Some(NetEvent::Roster(players))
+        }
+        // Dimension directory shapes: `realms` carries bare keys,
+        // `dimension_directory` / `dimension_entries` carry key + title.
+        "realms" => {
+            let entries = packet["dimensions"]
+                .as_array()?
+                .iter()
+                .filter_map(|value| {
+                    let key = value.as_str()?.to_owned();
+                    Some(RealmEntry {
+                        title: key.clone(),
+                        key,
+                    })
+                })
+                .collect::<Vec<_>>();
+            (!entries.is_empty()).then_some(NetEvent::RealmDirectory(entries))
+        }
+        "dimension_directory" | "dimension_entries" => {
+            let entries = packet["dimensions"]
+                .as_array()?
+                .iter()
+                .filter_map(|entry| {
+                    let key = entry["key"].as_str()?.to_owned();
+                    let title = entry["title"].as_str().unwrap_or(&key).to_owned();
+                    Some(RealmEntry { key, title })
+                })
+                .collect::<Vec<_>>();
+            (!entries.is_empty()).then_some(NetEvent::RealmDirectory(entries))
+        }
         "block_snapshot_cells" => {
             let decoded = cells::decode_base64(packet["cells"].as_str()?).ok()?;
             Some(NetEvent::Snapshot {
@@ -135,17 +205,31 @@ pub(crate) fn translate(packet: &Value, bounds: RealmBounds) -> Option<NetEvent>
                 })
                 .collect(),
         }),
-        // The server uses two shapes for the same event. The official capture
-        // only contains `styled_chat`; a live 2026-12-15 probe of this client
-        // received the plain `chat` form (no `global`/`look`/`style`) for both
-        // foreign messages and the sender's own echo.
-        "chat" | "styled_chat" => Some(NetEvent::Chat(ChatMessage {
-            from_id: packet["from"]["id"].as_str()?.to_owned(),
-            from_name: packet["from"]["name"].as_str()?.to_owned(),
-            text: packet["text"].as_str()?.to_owned(),
-            global: packet["global"].as_bool().unwrap_or(true),
-            look: packet["look"].as_u64().unwrap_or(0),
-        })),
+        // The server uses several shapes for the same event. The official
+        // capture contains `styled_chat`; a live 2026-12-15 probe of this
+        // client received the plain `chat` form (no `global`/`look`/`style`)
+        // for both foreign messages and the sender's own echo. `supporter_chat`
+        // is the styled variant the reference client also accepts, and the
+        // type catalog lists a server → client `channel_chat` echo.
+        "chat" | "styled_chat" | "supporter_chat" | "channel_chat" => chat_event(packet),
+        // Presence and deaths are rendered as ordinary system chat lines, like
+        // the reference client does.
+        "join_leave" => {
+            let name = packet["name"].as_str().unwrap_or("?");
+            let verb = if packet["joined"].as_bool().unwrap_or(false) {
+                "joined"
+            } else {
+                "left"
+            };
+            Some(NetEvent::Notice(format!("{name} {verb} the server")))
+        }
+        "death_notice" => {
+            let text = packet["text"]
+                .as_str()
+                .or_else(|| packet["message"].as_str())
+                .unwrap_or("you died");
+            Some(NetEvent::Notice(format!("death: {text}")))
+        }
         // `poses` is a full ~20 Hz list of the players in the joined realm;
         // `poses_moving` carries the same `players` plus a parallel `motions`
         // array (u64s, semantics unknown). Empty lists are the common case and
@@ -155,13 +239,18 @@ pub(crate) fn translate(packet: &Value, bounds: RealmBounds) -> Option<NetEvent>
             if players.is_empty() {
                 return None;
             }
+            let motions = packet["motions"].as_array();
             let poses: Vec<PlayerPose> = players
                 .iter()
-                .filter_map(|player| {
+                .enumerate()
+                .filter_map(|(index, player)| {
                     Some(PlayerPose {
                         id: player["id"].as_str()?.to_owned(),
                         position: bounds.pose_from_wire(position3_f32(&player["position"])?),
                         yaw: player["yaw"].as_f64()? as f32,
+                        motion: motions
+                            .and_then(|motions| motions.get(index))
+                            .and_then(|value| value.as_u64()),
                     })
                 })
                 .collect();
@@ -187,6 +276,41 @@ pub(crate) fn translate(packet: &Value, bounds: RealmBounds) -> Option<NetEvent>
         )),
         _ => None,
     }
+}
+
+/// One chat-shaped packet → either a chat line or a sender-less notice.
+///
+/// The server omits `from` (or sends an empty name) for its own notices; those
+/// used to be dropped because the old code required `from.id` and `from.name`.
+fn chat_event(packet: &Value) -> Option<NetEvent> {
+    let text = packet["text"].as_str()?.to_owned();
+    let from = &packet["from"];
+    let from_name = from["name"].as_str().unwrap_or("");
+    if from_name.is_empty() {
+        return Some(NetEvent::Notice(text));
+    }
+    Some(NetEvent::Chat(ChatMessage {
+        from_id: from["id"].as_str().unwrap_or_default().to_owned(),
+        from_name: from_name.to_owned(),
+        text,
+        global: packet["global"].as_bool().unwrap_or(true),
+        friends: packet["friends"].as_bool().unwrap_or(false),
+        look: packet["look"].as_u64().unwrap_or(0),
+        realm: realm_kind(&from["realm"]),
+    }))
+}
+
+/// `realm.kind` as a short label (`home`, `hall`, `dimension`).
+fn realm_kind(realm: &Value) -> Option<String> {
+    realm["kind"].as_str().map(str::to_owned)
+}
+
+/// `realm.key` for dimensions or `realm.owner` for homes.
+fn realm_key(realm: &Value) -> Option<String> {
+    realm["key"]
+        .as_str()
+        .or_else(|| realm["owner"].as_str())
+        .map(str::to_owned)
 }
 
 fn position3(value: &Value) -> Option<[i32; 3]> {

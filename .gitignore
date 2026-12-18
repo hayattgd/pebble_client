@@ -3,3 +3,9 @@
 /*.log
 __pycache__
 reconnect_token
+Pebble.exe
+terrain_data/compiled/
+terrain_data/experiments/
+terrain_data/worlds/*/shots/*
+!terrain_data/worlds/*/shots/.gitkeep
+saves/

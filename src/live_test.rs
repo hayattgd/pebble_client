@@ -33,7 +33,7 @@ fn live_token() -> &'static str {
     LIVE_RECONNECT.trim()
 }
 #[cfg(test)]
-const LIVE_BUILD: u64 = 2026121207;
+const LIVE_BUILD: u64 = 2026121602;
 #[cfg(test)]
 const LIVE_SERVER: &str = "pebbleworlds.com";
 #[cfg(test)]
